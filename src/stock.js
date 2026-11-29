@@ -50,6 +50,7 @@ export async function stockRoute(request, env, me, p, m, b, q) {
   if ((r = p.match(/^\/stock\/(\d+)\/batches$/)) && m === 'POST') { if (!canManage(me)) return deny(); return done(await addBatches(env, me, +r[1], b)); }
   if (p === '/stock/move' && m === 'POST') { if (b.kind !== 'use' && !canManage(me)) return deny(); return done(await manualMove(env, me, b)); }
   if (p === '/stock/issue' && m === 'POST') return done(await issueToRoom(env, me, b));
+  if (p === '/stock/count' && m === 'POST') { if (!canManage(me)) return deny(); return done(await stockCount(env, me, b)); }
   if (p === '/stock/issues' && m === 'GET') return api({ ok: true, ...(await roomIssues(env, q('month'), q('room'))) });
   if ((r = p.match(/^\/stock\/issues\/([A-Z0-9-]+)\/void$/)) && m === 'POST') { if (!canManage(me)) return deny(); return done(await voidIssue(env, me, r[1], b)); }
 
@@ -272,6 +273,31 @@ async function manualMove(env, me, b) {
   } else await putIn(env, me, itemId, qty, num(b.unit_cost) >= 0 ? num(b.unit_cost) : null, kind, null, null, reason, { batch_no: clean(b.batch_no, 40), expiry: isDate(b.expiry) ? b.expiry : null });
   await audit(env, me, `stock.${kind}`, 'item', itemId, `${qty} · ${reason}`);
   return OK();
+}
+
+/* ---------------- physical count ----------------
+   Enter what is on the shelf; the difference from the app's figure is booked (opening stock the first time,
+   otherwise an adjustment), at the item's average cost. */
+async function stockCount(env, me, b) {
+  const lines = (Array.isArray(b.lines) ? b.lines : []).slice(0, 400).map(l => ({ item_id: parseInt(l.item_id, 10), counted: l.counted === '' || l.counted == null ? null : r3(l.counted), unit_cost: l.unit_cost === '' || l.unit_cost == null ? null : r2(l.unit_cost) }))
+    .filter(l => l.item_id && l.counted != null && l.counted >= 0);
+  if (!lines.length) return R(400, 'Enter at least one counted quantity.');
+  const note = clean(b.note, 100);
+  let changed = 0;
+  for (const l of lines) {
+    const it = await env.DB.prepare(`SELECT id, name, kind, avg_cost, cost, ${ONHAND} on_hand, (SELECT COUNT(*) FROM cl_stock_moves m2 WHERE m2.item_id=i.id) moves FROM cl_items i WHERE id=?`).bind(l.item_id).first();
+    if (!it || it.kind !== 'product') continue;
+    const diff = r3(l.counted - it.on_hand);
+    if (Math.abs(diff) < 1e-6) continue;
+    const first = !it.moves;
+    const reason = [first ? 'Opening stock (physical count)' : 'Physical count', note || null].filter(Boolean).join(' — ');
+    if (diff > 0) await putIn(env, me, it.id, diff, l.unit_cost ?? it.avg_cost ?? it.cost ?? null, first ? 'opening' : 'adjust', null, null, reason, null);
+    else await takeOut(env, me, it.id, -diff, 'adjust', null, null, reason, null);
+    if (l.unit_cost != null && first) await env.DB.prepare('UPDATE cl_items SET cost=COALESCE(cost, ?) WHERE id=?').bind(l.unit_cost, it.id).run();
+    changed++;
+  }
+  await audit(env, me, 'stock.count', 'item', null, `${changed} item(s) counted${note ? ' — ' + note : ''}`);
+  return OK({ changed });
 }
 
 /* ---------------- issue to room ----------------

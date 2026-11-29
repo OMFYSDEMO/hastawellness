@@ -1732,7 +1732,7 @@ async function productPicker(el, onPick) {
   input.addEventListener('blur', () => setTimeout(() => { list.hidden = true; }, 150));
 }
 function stockTabs(tab) {
-  const T = [['stock', 'Stock'], ['rooms', 'Room use'], ['orders', 'Purchase orders'], ['grn', 'Goods received'], ['suppliers', 'Suppliers'], ['purchases', 'Purchase report']];
+  const T = [['stock', 'Stock'], ['count', 'Stock count'], ['rooms', 'Room use'], ['orders', 'Purchase orders'], ['grn', 'Goods received'], ['suppliers', 'Suppliers'], ['purchases', 'Purchase report']];
   return `<nav class="tabs">${T.map(([k, l]) => `<a href="#/stock?tab=${k}" class="${k === tab ? 'on' : ''}" style="text-decoration:none">${l}</a>`).join('')}</nav>`;
 }
 
@@ -1813,6 +1813,7 @@ async function viewStock(tab, q) {
   if (tab === 'suppliers') return viewSuppliers();
   if (tab === 'purchases') return viewPurchaseReport(q.get('m'));
   if (tab === 'rooms') return viewRoomUse(q.get('m'), q.get('room'));
+  if (tab === 'count') return viewStockCount(q.get('f') || 'internal');
   const { items, alerts } = await api('/clinic/stock');
   const d60 = addDays(today(), 60);
   let f = q.get('f') || 'all', s = '';
@@ -1888,6 +1889,40 @@ function issueModal(items, after) {
         }).catch(e => toast(e.message, true));
       };
     } });
+}
+async function viewStockCount(f) {
+  const { items } = await api('/clinic/stock');
+  const counted = {};
+  let s = '';
+  MAIN.innerHTML = `<div class="head"><div><h1>Stock count</h1><p>Count the shelf and type what is there. Only the items you fill in are changed; the difference is booked as opening stock (first count) or an adjustment.</p></div>
+      <div class="acts" style="display:flex;gap:8px"><button class="btn ghost noprint" onclick="window.print()">${icon('printer', 18)}Print count sheet</button>${canMgr() ? `<button class="btn gold" data-save>${icon('check', 18)}Save count</button>` : ''}</div></div>${stockTabs('count')}
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px" class="noprint"><input class="in" data-q placeholder="Search product or code" style="max-width:300px">
+      <div class="seg">${[['internal', 'Internal use'], ['empty', 'Zero in the app'], ['all', 'All products']].map(([k, l]) => `<button type="button" data-sf="${k}" class="${k === f ? 'on' : ''}">${l}</button>`).join('')}</div>
+      ${inp('note', '', 'maxlength="100" placeholder="Note, e.g. Dental Suite shelf, 30 Nov" data-note style="max-width:320px"')}</div>
+    <section class="panel flush" data-list></section>${canMgr() ? '' : '<p class="small muted" style="margin-top:10px">Only managers can save a count. Print the sheet, count, and hand it to the duty manager.</p>'}`;
+  const base = items.filter(i => i.track_stock && (f === 'all' || (f === 'internal' ? !i.sellable : i.on_hand === 0 && !i.value)));
+  const draw = () => {
+    const ws = s.toLowerCase().split(/\s+/).filter(Boolean);
+    const list = base.filter(i => ws.every(w => (i.name + ' ' + (i.code || '')).toLowerCase().includes(w)));
+    MAIN.querySelector('[data-list]').innerHTML = list.length ? `<table class="t"><thead><tr><th>Product</th><th>Unit</th><th class="n">In the app</th><th class="n">Counted</th><th class="n">Unit cost ₹</th><th class="n">Difference</th></tr></thead><tbody>
+      ${list.map(i => { const c = counted[i.id]; const d = c && c.qty !== '' ? Number(c.qty) - i.on_hand : null; return `<tr><td><b>${esc(i.name)}</b><div class="small muted">${esc(i.code || '')}${i.sellable ? '' : ' · internal use'}</div></td><td class="small">${esc(i.unit || '')}</td><td class="n">${qtyf(i.on_hand)}</td>
+        <td class="n"><input class="in" data-c="${i.id}" type="number" min="0" step="any" value="${c ? esc(c.qty) : ''}" style="width:90px;height:34px;text-align:right"></td>
+        <td class="n">${i.avg_cost || i.cost ? `<span class="small muted">${money(i.avg_cost ?? i.cost)}</span>` : `<input class="in" data-u="${i.id}" type="number" min="0" step="any" value="${c && c.cost ? esc(c.cost) : ''}" placeholder="cost" style="width:90px;height:34px;text-align:right">`}</td>
+        <td class="n" style="font-weight:600;color:${d == null ? 'inherit' : d < 0 ? 'var(--alert)' : 'var(--good)'}">${d == null || Math.abs(d) < 1e-6 ? '' : (d > 0 ? '+' : '') + qtyf(d)}</td></tr>`; }).join('')}</tbody></table>`
+      : emptyState('package', 'Nothing to count here.');
+    MAIN.querySelectorAll('[data-c]').forEach(x => x.onchange = () => { counted[x.dataset.c] = { ...(counted[x.dataset.c] || {}), qty: x.value }; draw(); });
+    MAIN.querySelectorAll('[data-u]').forEach(x => x.onchange = () => { counted[x.dataset.u] = { ...(counted[x.dataset.u] || {}), cost: x.value }; });
+  };
+  MAIN.querySelectorAll('[data-sf]').forEach(b => b.onclick = () => go('#/stock?tab=count&f=' + b.dataset.sf));
+  MAIN.querySelector('[data-q]').oninput = e => { s = e.target.value; draw(); };
+  draw();
+  const sv = MAIN.querySelector('[data-save]');
+  if (sv) sv.onclick = () => {
+    const lines = Object.entries(counted).filter(([, c]) => c.qty !== '' && c.qty != null).map(([id, c]) => ({ item_id: +id, counted: c.qty, unit_cost: c.cost || '' }));
+    if (!lines.length) return toast('Type at least one counted quantity.', true);
+    if (!confirm(`Save the count for ${lines.length} item(s)?`)) return;
+    busy(sv, () => api('/clinic/stock/count', { method: 'POST', body: { lines, note: MAIN.querySelector('[data-note]').value } }), true).then(r => { toast(`${r.changed} item(s) updated`); route(); }).catch(e => toast(e.message, true));
+  };
 }
 async function viewRoomUse(m, room) {
   const [r, st] = await Promise.all([api('/clinic/stock/issues?' + new URLSearchParams({ month: m || '', room: room || '' })), api('/clinic/stock')]);
