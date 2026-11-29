@@ -50,6 +50,9 @@ export async function careRoute(request, env, me, p, m, b, q) {
   if ((r = p.match(/^\/plans\/(\d+)$/)) && m === 'PUT') { if (!canClinical(me)) return noClin(); return done(await savePlan(env, me, +r[1], b)); }
   if ((r = p.match(/^\/plans\/(\d+)\/status$/)) && m === 'POST') return done(await planStatus(env, me, +r[1], b));
   if ((r = p.match(/^\/plans\/(\d+)\/bill$/)) && m === 'POST') return done(await billPlan(env, me, +r[1], b));
+  if (p === '/plans/aligner' && m === 'GET') return done(await alignerInfo(env, parseInt(q('patient_id'), 10)));
+  if (p === '/plans/aligner' && m === 'POST') { if (!canClinical(me)) return noClin(); return done(await alignerCase(env, me, b)); }
+  if ((r = p.match(/^\/plans\/(\d+)\/aligner-extra$/)) && m === 'POST') { if (!canClinical(me)) return noClin(); return done(await alignerExtra(env, me, +r[1], b)); }
   if ((r = p.match(/^\/plan-items\/(\d+)\/done$/)) && m === 'POST') { if (!canClinical(me)) return noClin(); return done(await itemDone(env, me, +r[1], b)); }
 
   if (p === '/recalls' && m === 'GET') return api({ ok: true, recalls: await recallList(env, q('scope') || 'due') });
@@ -66,13 +69,17 @@ async function careFor(env, me, pid) {
   const clin = canClinical(me);
   const [plans, items, recalls] = await Promise.all([
     env.DB.prepare('SELECT * FROM cl_plans WHERE patient_id=? ORDER BY id DESC').bind(pid).all(),
-    env.DB.prepare(`SELECT pi.*, i.status inv_status, i.invoice_no FROM cl_plan_items pi JOIN cl_plans pl ON pl.id=pi.plan_id LEFT JOIN cl_invoices i ON i.id=pi.invoice_id WHERE pl.patient_id=? ORDER BY pi.plan_id, pi.stage, pi.sort, pi.id`).bind(pid).all(),
+    env.DB.prepare(`SELECT pi.*, i.status inv_status, i.invoice_no, it.code item_code, (SELECT IFNULL(SUM(amount),0) FROM cl_allocations al WHERE al.invoice_id=i.id) inv_paid, i.total inv_total FROM cl_plan_items pi JOIN cl_plans pl ON pl.id=pi.plan_id LEFT JOIN cl_invoices i ON i.id=pi.invoice_id LEFT JOIN cl_items it ON it.id=pi.item_id WHERE pl.patient_id=? ORDER BY pi.plan_id, pi.stage, pi.sort, pi.id`).bind(pid).all(),
     env.DB.prepare('SELECT * FROM cl_recalls WHERE patient_id=? ORDER BY due_date DESC LIMIT 50').bind(pid).all(),
   ]);
   const its = (items.results || []).map(x => ({ ...x, billed: !!(x.invoice_id && x.inv_status && x.inv_status !== 'cancelled') }));
   const out = {
     clinical: clin,
-    plans: (plans.results || []).map(pl => { const li = its.filter(x => x.plan_id === pl.id); return { ...pl, items: li, total: r2(li.reduce((s, x) => s + x.qty * x.unit_price - x.discount, 0)), billed_total: r2(li.filter(x => x.billed).reduce((s, x) => s + x.qty * x.unit_price - x.discount, 0)) }; }),
+    plans: (plans.results || []).map(pl => { const li = its.filter(x => x.plan_id === pl.id); return { ...pl, items: li, total: r2(li.reduce((s, x) => s + x.qty * x.unit_price - x.discount, 0)), billed_total: r2(li.filter(x => x.billed).reduce((s, x) => s + x.qty * x.unit_price - x.discount, 0)),
+      aligner: li.some(x => /^SV-DAL-/.test(x.item_code || '')),
+      final_total: r2(li.filter(x => x.billed && x.inv_status === 'final').reduce((s, x) => s + x.qty * x.unit_price - x.discount, 0)),
+      // Paid on the bills made from this plan (a bill's payment is shared across its lines in proportion).
+      paid_total: r2(li.filter(x => x.billed && x.inv_status === 'final' && x.inv_total > 0).reduce((s, x) => s + (x.qty * x.unit_price - x.discount) * Math.min(1, x.inv_paid / x.inv_total), 0)) }; }),
     recalls: recalls.results || [],
   };
   if (!clin) return out;
@@ -241,6 +248,105 @@ async function billPlan(env, me, id, b) {
   if (pl.status === 'accepted') { /* stays accepted until marked complete */ }
   await audit(env, me, 'plan.bill', 'patient', pl.patient_id, `${pl.title}: ${pick.length} lines → invoice ${invId}`);
   return OK({ invoice_id: invId });
+}
+/* ---------------- clear-aligner cases ----------------
+   The doctor enters the case (D-Align rate, number of aligners, attachments, plan fee, scan) and a plan plus a
+   draft bill are created in one step; the front desk finalises the bill and takes payments as usual. */
+const ALN_RATES = { 3000: 'SV-DAL-3000', 2750: 'SV-DAL-2750', 2500: 'SV-DAL-2500' };
+const ALN_CODES = { plan: 'SV-ALN-PLAN', attach: 'SV-ALN-ATT', scan: 'SV-63' };
+async function itemByCode(env, code) { return env.DB.prepare('SELECT id, code, name, price, sellable, active FROM cl_items WHERE code=?').bind(code).first(); }
+async function lastScan(env, pid) {
+  return env.DB.prepare(`SELECT i.invoice_no, i.invoice_date, l.total FROM cl_invoice_lines l JOIN cl_invoices i ON i.id=l.invoice_id JOIN cl_items it ON it.id=l.item_id
+    WHERE i.patient_id=? AND i.status IN ('final','draft') AND (it.code IN ('SV-63','SV-85') OR it.name LIKE '%intra%oral%scan%') AND i.invoice_date >= ? ORDER BY i.invoice_date DESC LIMIT 1`).bind(pid, addDays(today(), -180)).first();
+}
+async function alignerInfo(env, pid) {
+  if (!(await patientOk(env, pid))) return R(400, 'Choose the patient.');
+  const items = {};
+  for (const [k, code] of Object.entries({ ...ALN_RATES, ...ALN_CODES })) items[k] = await itemByCode(env, code);
+  const retainer = await env.DB.prepare("SELECT id, name, price FROM cl_items WHERE active=1 AND sellable=1 AND kind='service' AND name LIKE 'Retainer%' ORDER BY id LIMIT 1").first();
+  return OK({ items, retainer, scan: await lastScan(env, pid) });
+}
+async function draftFromPlan(env, me, pl, rows, authoriser, reason) {
+  const lines = rows.map(x => ({ item_id: x.item_id, qty: x.qty, unit_price: x.unit_price, discount: x.discount, discount_reason: x.discount ? reason : null, doctor_id: me.id }));
+  return createInvoiceWithLines(env, me, pl.patient_id, lines, authoriser);
+}
+async function alignerCase(env, me, b) {
+  const pid = parseInt(b.patient_id, 10);
+  if (!(await patientOk(env, pid))) return R(400, 'Choose the patient.');
+  const rate = parseInt(b.rate, 10), rateItem = ALN_RATES[rate] && await itemByCode(env, ALN_RATES[rate]);
+  if (!rateItem) return R(400, 'Choose the D-Align rate.');
+  const int = (v, max) => Math.max(0, Math.min(max, parseInt(v, 10) || 0));
+  const upper = int(b.upper, 80), lower = int(b.lower, 80), n = upper + lower, att = int(b.attachments, 99);
+  if (!n) return R(400, 'Enter the number of upper and lower aligners.');
+  const planItem = await itemByCode(env, ALN_CODES.plan), attItem = await itemByCode(env, ALN_CODES.attach), scanItem = await itemByCode(env, ALN_CODES.scan);
+  // Bills use price-list prices; anything agreed below that is a discount (see agreed_total).
+  const planFee = b.plan_fee === false || b.plan_fee === '0' || b.plan_fee === 0 ? 0 : planItem.price;
+  const scanFee = b.scan === 'add' ? scanItem.price : 0;
+  const rows = [];
+  if (b.scan === 'add') rows.push({ item: scanItem, qty: 1, unit_price: scanFee, stage: 1, note: 'Intra-oral scan' });
+  if (planFee > 0) rows.push({ item: planItem, qty: 1, unit_price: planFee, stage: 1, note: null });
+  rows.push({ item: rateItem, qty: n, unit_price: rate, stage: 2, note: `Upper ${upper} · Lower ${lower}`, aligners: true });
+  if (att) rows.push({ item: attItem, qty: att, unit_price: attItem.price, stage: 2, note: null });
+  const list = r2(rows.reduce((s, x) => s + x.qty * x.unit_price, 0));
+  // An agreed price below the list price becomes a discount on the aligner line.
+  let discount = 0;
+  if (b.agreed_total !== '' && b.agreed_total != null) {
+    const agreed = r2(b.agreed_total);
+    if (!(agreed > 0) || agreed > list) return R(400, `The agreed price must be between ₹1 and the list price ₹${list.toLocaleString('en-IN')}.`);
+    discount = r2(list - agreed);
+    const al = rows.find(x => x.aligners);
+    if (discount > al.qty * al.unit_price) return R(400, 'That discount is more than the aligner amount.');
+    al.discount = discount;
+  }
+  const reason = discount ? clean(b.discount_reason, 100) : null;
+  if (discount && !reason) return R(400, 'Give the reason for the agreed price (e.g. "₹2,750 aligner given at ₹2,500").');
+  const title = `Clear aligner — D-Align, ${n} aligners`;
+  const notes = [`Upper ${upper}, lower ${lower} aligners @ ₹${rate.toLocaleString('en-IN')}`, att ? `${att} attachments` : null, b.scan === 'billed' ? 'scan billed earlier' : null, discount ? `agreed price ₹${r2(list - discount).toLocaleString('en-IN')} (${reason})` : null, clean(b.notes, 200) || null].filter(Boolean).join(' · ');
+  const dept = await env.DB.prepare("SELECT id FROM cl_departments WHERE name LIKE 'Dental%' ORDER BY id LIMIT 1").first();
+  const planId = (await env.DB.prepare("INSERT INTO cl_plans (patient_id, title, dept_id, status, notes, created_by, created_by_name, accepted_at) VALUES (?,?,?,'accepted',?,?,?,?)").bind(pid, title, dept ? dept.id : null, notes.slice(0, 500), me.id, me.name, nowIso()).run()).meta.last_row_id;
+  let sort = 0;
+  for (const x of rows) x.pi = (await env.DB.prepare('INSERT INTO cl_plan_items (plan_id, item_id, name, qty, unit_price, discount, stage, note, sort) VALUES (?,?,?,?,?,?,?,?,?)').bind(planId, x.item.id, x.item.name, x.qty, x.unit_price, x.discount || 0, x.stage, x.note, sort++).run()).meta.last_row_id;
+  const res = await draftFromPlan(env, me, { patient_id: pid }, rows.map(x => ({ item_id: x.item.id, qty: x.qty, unit_price: x.unit_price, discount: x.discount || 0 })), b.authoriser, `Agreed aligner price: ${reason}`.slice(0, 120));
+  if (res[0] !== 200) {
+    await env.DB.prepare('DELETE FROM cl_plan_items WHERE plan_id=?').bind(planId).run();
+    await env.DB.prepare('DELETE FROM cl_plans WHERE id=?').bind(planId).run();
+    return res;
+  }
+  const invId = res[2].id;
+  await env.DB.prepare('UPDATE cl_plan_items SET invoice_id=? WHERE plan_id=?').bind(invId, planId).run();
+  if (b.appointment_id) await env.DB.prepare('UPDATE cl_invoices SET appointment_id=? WHERE id=? AND EXISTS (SELECT 1 FROM cl_appointments WHERE id=? AND patient_id=?)').bind(parseInt(b.appointment_id, 10), invId, parseInt(b.appointment_id, 10), pid).run();
+  await audit(env, me, 'plan.aligner', 'patient', pid, `${title} → draft bill ${invId}`);
+  return OK({ plan_id: planId, invoice_id: invId });
+}
+// Later in the case: more aligners (refinement), a replacement for a lost aligner, or retainers.
+async function alignerExtra(env, me, planId, b) {
+  const pl = await env.DB.prepare('SELECT * FROM cl_plans WHERE id=?').bind(planId).first();
+  if (!pl || pl.status !== 'accepted') return R(400, 'Extras can be added to an open (accepted) aligner plan only.');
+  const { results } = await env.DB.prepare('SELECT pi.*, it.code FROM cl_plan_items pi JOIN cl_items it ON it.id=pi.item_id WHERE pi.plan_id=?').bind(planId).all();
+  const al = (results || []).find(x => /^SV-DAL-/.test(x.code || ''));
+  if (!al) return R(400, 'This is not an aligner plan.');
+  const qty = Math.max(1, Math.min(80, parseInt(b.qty, 10) || 1));
+  let item, price, note;
+  if (b.kind === 'retainer') {
+    item = await env.DB.prepare("SELECT id, name, price FROM cl_items WHERE active=1 AND sellable=1 AND kind='service' AND name LIKE 'Retainer%' ORDER BY id LIMIT 1").first();
+    if (!item) return R(400, 'Add a "Retainer" service to the price list first.');
+    price = item.price; note = 'Retainers';
+  } else if (b.kind === 'refinement' || b.kind === 'replacement') {
+    const rate = parseInt(b.rate, 10) || al.unit_price;
+    item = ALN_RATES[rate] && await itemByCode(env, ALN_RATES[rate]);
+    if (!item) return R(400, 'Choose the D-Align rate.');
+    price = rate; note = b.kind === 'refinement' ? 'Refinement aligners' : 'Replacement aligner(s)';
+  } else if (b.kind === 'attachments') {
+    item = await itemByCode(env, ALN_CODES.attach); price = item.price; note = 'Extra attachments';
+  } else return R(400, 'Choose what to add.');
+  const stage = Math.min(9, Math.max(...(results || []).map(x => x.stage)) + 1);
+  const extra = clean(b.note, 120);
+  const piId = (await env.DB.prepare('INSERT INTO cl_plan_items (plan_id, item_id, name, qty, unit_price, discount, stage, note, sort) VALUES (?,?,?,?,?,0,?,?,?)').bind(planId, item.id, item.name, qty, price, stage, [note, extra].filter(Boolean).join(' — '), 100 + (results || []).length).run()).meta.last_row_id;
+  const res = await draftFromPlan(env, me, pl, [{ item_id: item.id, qty, unit_price: price, discount: 0 }], b.authoriser, null);
+  if (res[0] !== 200) { await env.DB.prepare('DELETE FROM cl_plan_items WHERE id=?').bind(piId).run(); return res; }
+  await env.DB.prepare('UPDATE cl_plan_items SET invoice_id=? WHERE id=?').bind(res[2].id, piId).run();
+  await audit(env, me, 'plan.aligner_extra', 'patient', pl.patient_id, `${note} × ${qty} → draft bill ${res[2].id}`);
+  return OK({ invoice_id: res[2].id });
 }
 async function itemDone(env, me, id, b) {
   const x = await env.DB.prepare('SELECT pi.*, pl.patient_id FROM cl_plan_items pi JOIN cl_plans pl ON pl.id=pi.plan_id WHERE pi.id=?').bind(id).first();

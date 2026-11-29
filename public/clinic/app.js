@@ -2143,14 +2143,17 @@ function dentalTab(p, c, body, after) {
 
 /* Treatment plans */
 function plansTab(p, c, body, after) {
-  body.innerHTML = `${isClin() ? `<div style="display:flex;justify-content:flex-end;margin-bottom:12px"><button class="btn gold" data-new>${icon('plus', 18)}New treatment plan</button></div>` : ''}
-    ${c.plans.length ? c.plans.map(pl => `<section class="panel flush" style="margin-bottom:14px" data-plan="${pl.id}"><div class="panel-h" style="padding:16px 20px 0"><div><h3>${esc(pl.title)} ${pill(pl.status, PLST[pl.status])}</h3><p class="small muted">${pl.dept_id ? deptTag(pl.dept_id) + ' · ' : ''}${esc(pl.created_by_name || '')} · ${esc(fDate(pl.created_at.slice(0, 10)))} · total ${money(pl.total)} · billed ${money(pl.billed_total)}</p>${pl.notes ? `<p class="small" style="margin-top:4px">${esc(pl.notes)}</p>` : ''}</div>
+  body.innerHTML = `${isClin() ? `<div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:12px"><button class="btn" data-aligner>${icon('sparkles', 18)}New aligner case</button><button class="btn gold" data-new>${icon('plus', 18)}New treatment plan</button></div>` : ''}
+    ${c.plans.length ? c.plans.map(pl => `<section class="panel flush" style="margin-bottom:14px" data-plan="${pl.id}"><div class="panel-h" style="padding:16px 20px 0"><div><h3>${esc(pl.title)} ${pill(pl.status, PLST[pl.status])}</h3><p class="small muted">${pl.dept_id ? deptTag(pl.dept_id) + ' · ' : ''}${esc(pl.created_by_name || '')} · ${esc(fDate(pl.created_at.slice(0, 10)))} · total ${money(pl.total)} · billed ${money(pl.billed_total)} · paid ${money(pl.paid_total || 0)}${(pl.final_total || 0) - (pl.paid_total || 0) > 0.5 ? ` · <b style="color:var(--warn)">due ${money(pl.final_total - (pl.paid_total || 0))}</b>` : ''}</p>${pl.notes ? `<p class="small" style="margin-top:4px">${esc(pl.notes)}</p>` : ''}</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">${['proposed', 'accepted'].includes(pl.status) && isClin() ? `<button class="btn sm ghost" data-edit="${pl.id}">${icon('pencil', 15)}Edit</button>` : ''}${pl.status === 'proposed' ? `<button class="btn sm gold" data-acc="${pl.id}">Patient accepted</button>` : ''}
+        ${pl.status === 'accepted' && pl.aligner && isClin() ? `<button class="btn sm" data-alx="${pl.id}">${icon('plus', 15)}Add to case</button>` : ''}
         ${pl.status === 'accepted' ? `<button class="btn sm gold" data-bill="${pl.id}">${icon('receipt', 15)}Bill selected</button><button class="btn sm quiet" data-done="${pl.id}">Mark complete</button>` : ''}${['proposed', 'accepted'].includes(pl.status) ? `<button class="btn sm quiet" data-cx="${pl.id}">Cancel</button>` : ''}</div></div>
       <table class="t"><thead><tr>${pl.status === 'accepted' ? '<th></th>' : ''}<th>Stage</th><th>Treatment</th><th>Tooth / area</th><th class="n">Qty</th><th class="n">Amount</th><th>Status</th></tr></thead><tbody>${pl.items.map(x => `<tr>${pl.status === 'accepted' ? `<td>${x.billed ? '' : `<input type="checkbox" data-pick="${x.id}" checked>`}</td>` : ''}<td>${x.stage}</td><td><b>${esc(x.name)}</b>${x.note ? `<div class="small muted">${esc(x.note)}</div>` : ''}</td><td class="small">${esc(x.tooth || '')}</td><td class="n">${x.qty}</td>
         <td class="n money">${money(x.qty * x.unit_price - x.discount)}${x.discount ? `<div class="small muted">after ${money(x.discount)} off</div>` : ''}</td><td class="small">${x.billed ? `<a href="#/invoice/${x.invoice_id}">${esc(x.invoice_no || 'draft bill')}</a>` : 'Not billed'}${isClin() ? ` · <label style="white-space:nowrap"><input type="checkbox" data-dn="${x.id}" ${x.done ? 'checked' : ''}> done</label>` : x.done ? ' · done' : ''}</td></tr>`).join('')}</tbody></table></section>`).join('')
     : `<section class="panel">${emptyState('list-checks', 'No treatment plans yet.')}</section>`}`;
   const nw = body.querySelector('[data-new]'); if (nw) nw.onclick = () => planModal(p, null, after);
+  const al = body.querySelector('[data-aligner]'); if (al) al.onclick = () => alignerModal(p, after);
+  body.querySelectorAll('[data-alx]').forEach(b => b.onclick = () => alignerExtraModal(p, c.plans.find(x => x.id === +b.dataset.alx), after));
   body.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => planModal(p, c.plans.find(x => x.id === +b.dataset.edit), after));
   const st2 = (id, status, reason) => api(`/clinic/plans/${id}/status`, { method: 'POST', body: { status, reason } }).then(() => { toast('Updated'); after(); }).catch(e => toast(e.message, true));
   body.querySelectorAll('[data-acc]').forEach(b => b.onclick = () => st2(b.dataset.acc, 'accepted'));
@@ -2169,6 +2172,70 @@ function plansTab(p, c, body, after) {
         onMount(el, close) { el.querySelector('[data-close]').addEventListener('click', () => reject(new Error('Not authorised.'))); const ok = el.querySelector('[data-ok]'); ok.onclick = () => busy(ok, () => send(formData(el.querySelector('[data-f]'))), true).then(r => { close(); resolve(r); }).catch(er => toast(er.message, true)); } }));
     })).then(r => { toast('Draft bill created'); go('#/invoice/' + r.invoice_id); }).catch(() => {});
   });
+}
+// Sends a request; if a discount needs a manager's approval, asks for their sign-in and sends it again.
+function withAuthoriser(send) {
+  return send().catch(e => {
+    if (!(e.data && e.data.code === 'authorise')) throw e;
+    return new Promise((resolve, reject) => modal({ title: 'Discount authorisation', body: `<p>${esc(e.message)}</p><form data-f class="stack" style="gap:12px">${field('Approver username', inp('username', '', 'autocapitalize="none"'))}${field('Their password', inp('password', '', 'type="password"'))}</form>`,
+      actions: '<button class="btn ghost" data-close>Cancel</button><button class="btn" data-ok>Authorise</button>',
+      onMount(el, close) { el.querySelector('[data-close]').addEventListener('click', () => reject(new Error('Not authorised.'))); const ok = el.querySelector('[data-ok]'); ok.onclick = () => busy(ok, () => send(formData(el.querySelector('[data-f]'))), true).then(r => { close(); resolve(r); }).catch(er => toast(er.message, true)); } }));
+  });
+}
+/* Clear-aligner case: the doctor enters the case, the app makes the plan and a draft bill for the front desk. */
+async function alignerModal(p, after) {
+  const info = await api('/clinic/plans/aligner?patient_id=' + p.id);
+  if (!info.items[2500] || !info.items.plan || !info.items.attach) return toast('The D-Align price list items are missing — ask the admin.', true);
+  const scanFee = info.items.scan ? info.items.scan.price : 2500;
+  const rates = [3000, 2750, 2500];
+  modal({ title: 'New aligner case — ' + p.name, wide: true, body: `<form data-f class="stack" style="gap:14px">
+      ${field('D-Align rate (per aligner)', `<div class="seg" data-rate>${rates.map(r => `<button type="button" data-r="${r}" class="${r === 2500 ? 'on' : ''}">${money(r)}</button>`).join('')}</div>`)}
+      <div class="grid3">${field('Upper aligners', inp('upper', '', 'type="number" min="0" max="80" inputmode="numeric"'))}${field('Lower aligners', inp('lower', '', 'type="number" min="0" max="80" inputmode="numeric"'))}${field('Attachments', inp('attachments', '', 'type="number" min="0" max="99" inputmode="numeric"'), money(info.items.attach.price) + ' each')}</div>
+      <div class="grid2">${field('Treatment plan fee', sel('plan_fee', [['1', 'Include — ' + money(info.items.plan.price)], ['0', 'Not charged']], '1'))}
+        ${field('Intra-oral scan', sel('scan', [['billed', info.scan ? `Already billed (${info.scan.invoice_no || 'draft'}, ${fDate(info.scan.invoice_date)}, ${money(info.scan.total)})` : 'Already billed / not needed'], ['add', 'Add to this bill — ' + money(scanFee)]], info.scan ? 'billed' : 'add'))}</div>
+      <div class="grid2">${field('Agreed price (₹)', inp('agreed_total', '', 'type="number" min="1" placeholder="leave empty for the list price"'), 'below the list price = discount on the aligners')}<div data-reason>${field('Reason for the agreed price', inp('discount_reason', '', 'maxlength="100" placeholder="e.g. ₹2,750 aligner given at ₹2,500"'))}</div></div>
+      ${field('Notes (optional)', inp('notes', '', 'maxlength="200"'))}
+    </form>
+    <div class="panel" style="margin-top:14px;background:var(--mist,#f3f6f6)"><div data-sum></div></div>
+    <p class="small muted" style="margin-top:8px">Saving creates the aligner plan and a <b>draft bill</b>. Front office checks it, finalises it and takes the payments. Discounts above the limit need Dr Akshara's approval.</p>`,
+    actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn gold" data-save>${icon('receipt', 18)}Save and create draft bill</button>`,
+    onMount(el, close) {
+      const f = el.querySelector('[data-f]');
+      let rate = 2500;
+      const sum = () => {
+        const v = formData(f), u = +v.upper || 0, l = +v.lower || 0, n = u + l, att = +v.attachments || 0, plan = v.plan_fee === '0' ? 0 : info.items.plan.price, scan = v.scan === 'add' ? scanFee : 0;
+        const list = n * rate + att * info.items.attach.price + plan + scan, agreed = v.agreed_total ? +v.agreed_total : null, disc = agreed && agreed < list ? list - agreed : 0;
+        el.querySelector('[data-reason]').style.visibility = disc ? 'visible' : 'hidden';
+        const rows = [scan ? ['Intra-oral scan', 1, scan] : null, plan ? ['Aligner treatment plan', 1, plan] : null, n ? [`D-Align aligners (upper ${u}, lower ${l}) @ ${money(rate)}`, n, rate] : null, att ? [`Composite attachments @ ${money(info.items.attach.price)}`, att, info.items.attach.price] : null].filter(Boolean);
+        el.querySelector('[data-sum]').innerHTML = `<table class="t"><tbody>${rows.map(([t, q, pr]) => `<tr><td>${esc(t)}</td><td class="n">${q}</td><td class="n money">${money(q * pr)}</td></tr>`).join('') || '<tr><td class="muted">Enter the number of aligners.</td></tr>'}
+          ${disc ? `<tr><td>Agreed price discount</td><td></td><td class="n money">− ${money(disc)}</td></tr>` : ''}<tr><td><b>Bill total</b></td><td></td><td class="n money"><b>${money(list - disc)}</b></td></tr></tbody></table>${info.scan && v.scan === 'add' ? `<p class="small" style="color:var(--warn);margin-top:6px">A scan was already billed on ${esc(fDate(info.scan.invoice_date))} — check before adding it again.</p>` : ''}`;
+      };
+      el.querySelectorAll('[data-r]').forEach(b => b.onclick = () => { rate = +b.dataset.r; el.querySelectorAll('[data-r]').forEach(x => x.classList.toggle('on', x === b)); sum(); });
+      f.addEventListener('input', sum); f.addEventListener('change', sum); sum();
+      const s = el.querySelector('[data-save]');
+      s.onclick = () => {
+        const v = formData(f);
+        if (!(+v.upper || +v.lower)) return toast('Enter the number of upper and lower aligners.', true);
+        busy(s, () => withAuthoriser(authoriser => api('/clinic/plans/aligner', { method: 'POST', body: { ...v, rate, patient_id: p.id, authoriser } })), true)
+          .then(r => { close(); toast('Aligner plan saved — draft bill ready for the front desk'); after(); go('#/invoice/' + r.invoice_id); }).catch(e => toast(e.message, true));
+      };
+    } });
+}
+function alignerExtraModal(p, pl, after) {
+  const al = pl.items.find(x => /^SV-DAL-/.test(x.item_code || ''));
+  const KINDS = [['refinement', 'Refinement aligners'], ['replacement', 'Replacement for lost / broken aligner'], ['attachments', 'Extra attachments'], ['retainer', 'Retainers']];
+  modal({ title: 'Add to aligner case', body: `<form data-f class="stack" style="gap:12px">${field('What', sel('kind', KINDS, 'refinement'))}
+      <div class="grid2">${field('Quantity', inp('qty', 1, 'type="number" min="1" max="80"'))}<div data-rt>${field('Rate per aligner', sel('rate', [[3000, '₹3,000'], [2750, '₹2,750'], [2500, '₹2,500']], al ? al.unit_price : 2500))}</div></div>
+      ${field('Note (optional)', inp('note', '', 'maxlength="120"'))}</form><p class="small muted" style="margin-top:8px">This adds a new stage to the plan and creates a draft bill for it.</p>`,
+    actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn gold" data-save>Add and create draft bill</button>`,
+    onMount(el, close) {
+      const f = el.querySelector('[data-f]');
+      const vis = () => { const k = f.kind.value; el.querySelector('[data-rt]').style.display = ['refinement', 'replacement'].includes(k) ? '' : 'none'; };
+      f.kind.onchange = vis; vis();
+      const s = el.querySelector('[data-save]');
+      s.onclick = () => busy(s, () => withAuthoriser(authoriser => api(`/clinic/plans/${pl.id}/aligner-extra`, { method: 'POST', body: { ...formData(f), authoriser } })), true)
+        .then(r => { close(); toast('Draft bill created'); after(); go('#/invoice/' + r.invoice_id); }).catch(e => toast(e.message, true));
+    } });
 }
 async function planModal(p, pl, after) {
   await catalogue();
