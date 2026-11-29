@@ -642,7 +642,10 @@ async function viewPatient(id, tab) {
   } else if (tab === 'ems') {
     body.innerHTML = emsPanel(d); wireEmsPanel(body, d, after);
   } else if (tab === 'invoices') {
-    body.innerHTML = `<section class="panel flush">${invoiceTable(d.invoices, false)}</section>`; wireInvoiceTable(body);
+    // Cancelled bills stay on record (their numbers can't be reused) but are hidden unless asked for.
+    const cx = d.invoices.filter(x => x.status === 'cancelled'), showCx = new URLSearchParams(location.hash.split('?')[1] || '').get('cancelled') === '1';
+    body.innerHTML = `<section class="panel flush">${invoiceTable(showCx ? d.invoices : d.invoices.filter(x => x.status !== 'cancelled'), false)}</section>
+      ${cx.length ? `<p class="small" style="margin-top:10px"><a href="#/patient/${p.id}?tab=invoices${showCx ? '' : '&cancelled=1'}">${showCx ? 'Hide cancelled bills' : `Show ${cx.length} cancelled bill${cx.length > 1 ? 's' : ''}`}</a></p>` : ''}`; wireInvoiceTable(body);
   } else if (tab === 'payments') {
     body.innerHTML = `<section class="panel flush">${d.payments.length ? `<table class="t"><thead><tr><th>Date</th><th>Mode</th><th>Reference</th><th class="n">Amount</th><th class="n">Applied</th><th>By</th><th></th></tr></thead><tbody>
       ${d.payments.map(x => `<tr${x.voided ? ' style="opacity:.5;text-decoration:line-through"' : ''}><td>${esc(fDate(x.paid_on))}</td><td>${esc(B.modes[x.mode])}${x.lender ? ' · ' + esc(x.lender) : ''}</td><td class="small">${esc(x.reference || '—')}</td><td class="n money">${money(x.amount)}</td><td class="n money">${money(x.allocated)}</td><td class="small">${esc(x.staff_name || '')}</td>
