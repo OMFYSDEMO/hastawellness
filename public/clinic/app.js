@@ -1732,7 +1732,7 @@ async function productPicker(el, onPick) {
   input.addEventListener('blur', () => setTimeout(() => { list.hidden = true; }, 150));
 }
 function stockTabs(tab) {
-  const T = [['stock', 'Stock'], ['orders', 'Purchase orders'], ['grn', 'Goods received'], ['suppliers', 'Suppliers'], ['purchases', 'Purchase report']];
+  const T = [['stock', 'Stock'], ['rooms', 'Room use'], ['orders', 'Purchase orders'], ['grn', 'Goods received'], ['suppliers', 'Suppliers'], ['purchases', 'Purchase report']];
   return `<nav class="tabs">${T.map(([k, l]) => `<a href="#/stock?tab=${k}" class="${k === tab ? 'on' : ''}" style="text-decoration:none">${l}</a>`).join('')}</nav>`;
 }
 
@@ -1812,11 +1812,12 @@ async function viewStock(tab, q) {
   if (tab === 'grn') return viewGRNList();
   if (tab === 'suppliers') return viewSuppliers();
   if (tab === 'purchases') return viewPurchaseReport(q.get('m'));
+  if (tab === 'rooms') return viewRoomUse(q.get('m'), q.get('room'));
   const { items, alerts } = await api('/clinic/stock');
   const d60 = addDays(today(), 60);
   let f = q.get('f') || 'all', s = '';
   MAIN.innerHTML = `<div class="head"><div><h1>Stock</h1><p>${items.filter(i => i.on_hand > 0).length} products in stock · value ${money(items.reduce((a, i) => a + i.value, 0))}</p></div>
-      <div class="acts" style="display:flex;gap:8px">${canMgr() ? `<button class="btn ghost" data-newprod>${icon('plus', 18)}New product</button>` : ''}<a class="btn ghost" href="#/grn/new">${icon('package', 18)}Receive goods</a><a class="btn gold" href="#/po/new">${icon('plus', 18)}New order</a></div></div>${stockTabs('stock')}
+      <div class="acts" style="display:flex;gap:8px">${canMgr() ? `<button class="btn ghost" data-newprod>${icon('plus', 18)}New product</button>` : ''}<button class="btn ghost" data-issue>${icon('home', 18)}Issue to room</button><a class="btn ghost" href="#/grn/new">${icon('package', 18)}Receive goods</a><a class="btn gold" href="#/po/new">${icon('plus', 18)}New order</a></div></div>${stockTabs('stock')}
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px"><input class="in" data-q placeholder="Search product or code" style="max-width:300px">
       <div class="seg">${[['all', 'All'], ['low', `Low / out (${alerts.low})`], ['exp', `Expiring ≤ 60 days (${alerts.expiring})`], ['neg', 'Below zero']].map(([k, l]) => `<button data-f="${k}" class="${k === f ? 'on' : ''}">${l}</button>`).join('')}</div></div>
     <section class="panel flush" data-list></section>`;
@@ -1833,9 +1834,83 @@ async function viewStock(tab, q) {
     MAIN.querySelectorAll('[data-id]').forEach(r => r.onclick = () => stockItemModal(+r.dataset.id, () => route()));
   };
   MAIN.querySelector('[data-q]').oninput = e => { s = e.target.value; draw(); };
+  MAIN.querySelector('[data-issue]').onclick = () => issueModal(items, () => go('#/stock?tab=rooms'));
   const np = MAIN.querySelector('[data-newprod]'); if (np) np.onclick = () => productModal(id => { route(); setTimeout(() => stockItemModal(id, () => route()), 400); });
   MAIN.querySelectorAll('[data-f]').forEach(b => b.onclick = () => { f = b.dataset.f; MAIN.querySelectorAll('[data-f]').forEach(x => x.classList.toggle('on', x === b)); draw(); });
   draw();
+}
+/* ---------------- Issue to room & room use ---------------- */
+function issueModal(items, after) {
+  const rooms = B.rooms.filter(r => r.active);
+  let lastRoom = ''; try { lastRoom = localStorage.getItem('hw_issue_room') || ''; } catch {}
+  const prods = items.filter(i => i.active !== 0);
+  let lines = [], patient = null;
+  modal({ title: 'Issue stock to a room', wide: true, body: `<form data-f class="stack" style="gap:12px"><div class="grid2">${field('Room', sel('room_id', [['', 'Choose…'], ...rooms.map(r => [r.id, r.name])], lastRoom))}${field('Note (optional)', inp('note', '', 'maxlength="150" placeholder="e.g. weekly restock"'))}</div>
+      ${field('For one patient? (optional — for costly items)', '<div data-pt></div>')}</form>
+      <div style="margin-top:12px;overflow-x:auto"><table class="t"><thead><tr><th>Item</th><th class="n">On hand</th><th class="n">Quantity</th><th></th></tr></thead><tbody data-l></tbody></table></div>
+      <div class="picker" style="margin-top:10px" data-pick><input class="in" placeholder="Add an item — type a name or code" autocomplete="off"><div class="list" hidden></div></div>
+      <p class="small muted" style="margin-top:8px">Stock comes out of the store (earliest expiry first) and is recorded against the room.</p>`,
+    actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn gold" data-save>${icon('check', 18)}Issue</button>`,
+    onMount(el, close) {
+      const tb = el.querySelector('[data-l]');
+      const draw = () => {
+        tb.innerHTML = lines.map((l, i) => `<tr><td><b>${esc(l.name)}</b><div class="small muted">${esc(l.unit || '')}</div></td><td class="n${l.on_hand < (Number(l.qty) || 0) ? '" style="color:var(--alert);font-weight:700' : ''}">${qtyf(l.on_hand)}</td>
+          <td class="n"><input class="in" data-q="${i}" type="number" min="0" step="any" value="${l.qty}" style="width:90px;height:34px;text-align:right"></td><td><button type="button" class="btn sm quiet icon" data-rm="${i}" aria-label="Remove">${icon('x', 15)}</button></td></tr>`).join('') || '<tr><td colspan="4" class="muted">Add the items below.</td></tr>';
+        tb.querySelectorAll('[data-q]').forEach(x => x.oninput = () => { lines[+x.dataset.q].qty = x.value; });
+        tb.querySelectorAll('[data-q]').forEach(x => x.onchange = draw);
+        tb.querySelectorAll('[data-rm]').forEach(x => x.onclick = () => { lines.splice(+x.dataset.rm, 1); draw(); });
+      };
+      draw();
+      patientPicker(el.querySelector('[data-pt]'), pt => { patient = pt; });
+      const pk = el.querySelector('[data-pick]'), input = pk.querySelector('input'), list = pk.querySelector('.list');
+      input.oninput = () => {
+        const ws = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+        const hits = ws.length ? prods.filter(i => ws.every(w => (i.name + ' ' + (i.code || '')).toLowerCase().includes(w))).slice(0, 12) : [];
+        list.hidden = !hits.length;
+        list.innerHTML = hits.map(i => `<div class="opt" data-id="${i.id}"><b>${esc(i.name)}</b><span class="small muted">${qtyf(i.on_hand)} ${esc(i.unit || '')} on hand${i.sellable ? '' : ' · internal use'}</span></div>`).join('');
+        list.querySelectorAll('[data-id]').forEach(b => b.onclick = () => {
+          const it = prods.find(x => x.id === +b.dataset.id);
+          const ex = lines.find(x => x.item_id === it.id);
+          if (ex) ex.qty = (Number(ex.qty) || 0) + 1; else lines.push({ item_id: it.id, name: it.name, unit: it.unit, on_hand: it.on_hand, qty: 1 });
+          input.value = ''; list.hidden = true; draw();
+          const last = tb.querySelector(`[data-q="${lines.findIndex(x => x.item_id === it.id)}"]`); if (last) { last.focus(); last.select(); }
+        });
+      };
+      const s = el.querySelector('[data-save]');
+      s.onclick = () => {
+        const v = formData(el.querySelector('[data-f]'));
+        if (!v.room_id) return toast('Choose the room.', true);
+        const body = { room_id: v.room_id, note: v.note, patient_id: patient ? patient.id : null, lines: lines.map(l => ({ item_id: l.item_id, qty: Number(l.qty) || 0 })).filter(l => l.qty > 0) };
+        if (!body.lines.length) return toast('Add at least one item with a quantity.', true);
+        busy(s, () => api('/clinic/stock/issue', { method: 'POST', body }), true).then(r => {
+          try { localStorage.setItem('hw_issue_room', v.room_id); } catch {}
+          close(); toast(`Issued (${r.issue_no})`); if (r.short && r.short.length) setTimeout(() => toast('Stock now below zero for: ' + r.short.join(', ') + ' — add or count the stock.', true), 600); after && after();
+        }).catch(e => toast(e.message, true));
+      };
+    } });
+}
+async function viewRoomUse(m, room) {
+  const [r, st] = await Promise.all([api('/clinic/stock/issues?' + new URLSearchParams({ month: m || '', room: room || '' })), api('/clinic/stock')]);
+  const rooms = B.rooms;
+  const totals = {};
+  r.by_item.forEach(x => { totals[x.room_id] = (totals[x.room_id] || 0) + x.cost; });
+  const grand = Object.values(totals).reduce((a, b) => a + b, 0);
+  const nav = (mm, rr) => go('#/stock?tab=rooms&m=' + mm + (rr ? '&room=' + rr : ''));
+  MAIN.innerHTML = `<div class="head"><div><h1>Room use</h1><p>Consumables issued to each room — ${esc(fDate(r.month + '-01').replace(/^\d+ /, ''))}</p></div>
+      <div class="acts" style="display:flex;gap:8px"><button class="btn ghost noprint" onclick="window.print()">${icon('printer', 18)}Print</button><button class="btn gold" data-issue>${icon('home', 18)}Issue to room</button></div></div>${stockTabs('rooms')}
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px" class="noprint">${inp('m', r.month, 'type="month" style="width:auto" data-m')}${sel('room', [['', 'All rooms'], ...rooms.map(x => [x.id, x.name])], room || '', 'data-room style="width:auto"')}</div>
+    <div class="kpis" style="margin-bottom:16px"><div class="kpi"><div class="l">Cost of consumables</div><div class="v money">${money(grand)}</div><div class="s">${r.issues.filter(x => !x.voided).length} issues</div></div>
+      ${rooms.filter(x => totals[x.id]).sort((a, b) => totals[b.id] - totals[a.id]).slice(0, 3).map(x => `<div class="kpi"><div class="l">${esc(x.name)}</div><div class="v money">${money(totals[x.id])}</div><div class="s">${grand ? Math.round(totals[x.id] / grand * 100) : 0}% of the month</div></div>`).join('')}</div>
+    <section class="panel flush" style="margin-bottom:16px"><div class="panel-h" style="padding:16px 20px 0"><h3>By room and item</h3></div>${r.by_item.length ? `<table class="t"><thead><tr><th>Room</th><th>Item</th><th class="n">Quantity</th><th class="n">Cost</th></tr></thead><tbody>
+      ${r.by_item.map((x, i) => `<tr><td>${i === 0 || r.by_item[i - 1].room_id !== x.room_id ? `<b>${esc(x.room_name || '—')}</b>` : ''}</td><td>${esc(x.name)}</td><td class="n">${qtyf(x.qty)} <small class="muted">${esc((x.unit || '').slice(0, 10))}</small></td><td class="n money">${money(x.cost)}</td></tr>`).join('')}</tbody></table>` : `<div style="padding:0 20px 16px">${emptyState('home', 'Nothing issued to rooms this month.')}</div>`}</section>
+    <section class="panel flush"><div class="panel-h" style="padding:16px 20px 0"><h3>Issues</h3></div>${r.issues.length ? `<table class="t"><thead><tr><th>Issue</th><th>When</th><th>Room</th><th>Items</th><th class="n">Cost</th><th>By</th><th class="noprint"></th></tr></thead><tbody>
+      ${r.issues.map(x => `<tr${x.voided ? ' style="opacity:.5;text-decoration:line-through"' : ''}><td><b>${esc(x.issue_no || '—')}</b></td><td class="small">${esc(fWhen(x.at.replace(' ', 'T').slice(0, 16)))}</td><td>${esc(x.room_name || '')}</td><td class="small">${esc(x.items || '')}${x.patient_name ? `<div>for <a href="#/patient/${x.patient_id}">${esc(x.patient_name)}</a></div>` : ''}${x.reason && x.reason.includes(' — ') ? `<div class="muted">${esc(x.reason.split(' — ').slice(1).join(' — '))}</div>` : ''}</td><td class="n money">${money(x.cost)}</td><td class="small">${esc(x.staff_name || '')}</td>
+        <td class="noprint">${!x.voided && x.issue_no && canMgr() ? `<button class="btn sm quiet" data-void="${esc(x.issue_no)}">Void</button>` : ''}</td></tr>`).join('')}</tbody></table>` : `<div style="padding:0 20px 16px">${emptyState('package', 'No issues yet.')}</div>`}</section>
+    <p class="small muted" style="margin-top:10px">Cost uses each item's average purchase cost. Set items used only in treatment to "Internal use only" in Stock settings so they can't be billed.</p>`;
+  MAIN.querySelector('[data-m]').onchange = e => nav(e.target.value, room);
+  MAIN.querySelector('[data-room]').onchange = e => nav(r.month, e.target.value);
+  MAIN.querySelector('[data-issue]').onclick = () => issueModal(st.items, () => route());
+  MAIN.querySelectorAll('[data-void]').forEach(b => b.onclick = () => { const reason = prompt('Why void this issue? The items go back into stock.'); if (!reason) return; busy(b, () => api(`/clinic/stock/issues/${b.dataset.void}/void`, { method: 'POST', body: { reason } })).then(() => { toast('Issue voided — stock put back'); route(); }).catch(() => {}); });
 }
 async function stockItemModal(id, after) {
   const d = await api('/clinic/stock/' + id), it = d.item;

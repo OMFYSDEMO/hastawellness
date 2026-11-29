@@ -49,6 +49,9 @@ export async function stockRoute(request, env, me, p, m, b, q) {
   if (p === '/stock/products' && m === 'POST') { if (!canManage(me)) return deny(); return done(await newProduct(env, me, b)); }
   if ((r = p.match(/^\/stock\/(\d+)\/batches$/)) && m === 'POST') { if (!canManage(me)) return deny(); return done(await addBatches(env, me, +r[1], b)); }
   if (p === '/stock/move' && m === 'POST') { if (b.kind !== 'use' && !canManage(me)) return deny(); return done(await manualMove(env, me, b)); }
+  if (p === '/stock/issue' && m === 'POST') return done(await issueToRoom(env, me, b));
+  if (p === '/stock/issues' && m === 'GET') return api({ ok: true, ...(await roomIssues(env, q('month'), q('room'))) });
+  if ((r = p.match(/^\/stock\/issues\/([A-Z0-9-]+)\/void$/)) && m === 'POST') { if (!canManage(me)) return deny(); return done(await voidIssue(env, me, r[1], b)); }
 
   if (p === '/pos' && m === 'GET') return api({ ok: true, pos: await listPOs(env, q('status')) });
   if (p === '/pos' && m === 'POST') return done(await savePO(env, me, null, b));
@@ -164,7 +167,8 @@ async function saveStockSettings(env, me, id, b) {
   return OK();
 }
 // Take stock out first-expiry-first-out. Anything beyond the batches on hand goes out unbatched (stock can go negative).
-async function takeOut(env, me, itemId, qty, kind, refType, refId, reason, batchId) {
+async function takeOut(env, me, itemId, qty, kind, refType, refId, reason, batchId, tag) {
+  const tg = tag || {};
   const item = await env.DB.prepare('SELECT avg_cost, cost FROM cl_items WHERE id=?').bind(itemId).first();
   const cost = item ? (item.avg_cost ?? item.cost ?? null) : null;
   let left = qty;
@@ -176,12 +180,12 @@ async function takeOut(env, me, itemId, qty, kind, refType, refId, reason, batch
     const take = Math.min(left, bt.qty_left);
     if (take <= 0) continue;
     await env.DB.prepare('UPDATE cl_batches SET qty_left=qty_left-? WHERE id=?').bind(take, bt.id).run();
-    await env.DB.prepare('INSERT INTO cl_stock_moves (item_id, batch_id, qty, unit_cost, kind, ref_type, ref_id, reason, staff_id, staff_name) VALUES (?,?,?,?,?,?,?,?,?,?)')
-      .bind(itemId, bt.id, -take, cost, kind, refType, refId, reason, me.id, me.name).run();
+    await env.DB.prepare('INSERT INTO cl_stock_moves (item_id, batch_id, qty, unit_cost, kind, ref_type, ref_id, reason, staff_id, staff_name, room_id, patient_id, issue_no) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .bind(itemId, bt.id, -take, cost, kind, refType, refId, reason, me.id, me.name, tg.room_id || null, tg.patient_id || null, tg.issue_no || null).run();
     left = r3(left - take);
   }
-  if (left > 1e-9) await env.DB.prepare('INSERT INTO cl_stock_moves (item_id, batch_id, qty, unit_cost, kind, ref_type, ref_id, reason, staff_id, staff_name) VALUES (?,?,?,?,?,?,?,?,?,?)')
-    .bind(itemId, null, -left, cost, kind, refType, refId, reason, me.id, me.name).run();
+  if (left > 1e-9) await env.DB.prepare('INSERT INTO cl_stock_moves (item_id, batch_id, qty, unit_cost, kind, ref_type, ref_id, reason, staff_id, staff_name, room_id, patient_id, issue_no) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .bind(itemId, null, -left, cost, kind, refType, refId, reason, me.id, me.name, tg.room_id || null, tg.patient_id || null, tg.issue_no || null).run();
 }
 async function putIn(env, me, itemId, qty, unitCost, kind, refType, refId, reason, batch) {
   // Moving average cost.
@@ -267,6 +271,67 @@ async function manualMove(env, me, b) {
     await env.DB.prepare('INSERT INTO cl_stock_moves (item_id, batch_id, qty, kind, reason, staff_id, staff_name) VALUES (?,?,?,?,?,?,?)').bind(itemId, batchId, qty, kind, reason, me.id, me.name).run();
   } else await putIn(env, me, itemId, qty, num(b.unit_cost) >= 0 ? num(b.unit_cost) : null, kind, null, null, reason, { batch_no: clean(b.batch_no, 40), expiry: isDate(b.expiry) ? b.expiry : null });
   await audit(env, me, `stock.${kind}`, 'item', itemId, `${qty} · ${reason}`);
+  return OK();
+}
+
+/* ---------------- issue to room ----------------
+   Consumables taken from the store for a clinic room (gloves, cotton, masks …), several items in one go,
+   optionally for one patient. Stock goes down (earliest expiry first) and the use is recorded against the room. */
+async function issueToRoom(env, me, b) {
+  const room = await env.DB.prepare('SELECT id, name FROM cl_rooms WHERE id=?').bind(parseInt(b.room_id, 10)).first();
+  if (!room) return R(400, 'Choose the room.');
+  const lines = (Array.isArray(b.lines) ? b.lines : []).slice(0, 40).map(l => ({ item_id: parseInt(l.item_id, 10), qty: r3(l.qty), batch_id: parseInt(l.batch_id, 10) || null })).filter(l => l.item_id && l.qty > 0);
+  if (!lines.length) return R(400, 'Add at least one item with a quantity.');
+  const patientId = parseInt(b.patient_id, 10) || null;
+  if (patientId && !(await env.DB.prepare('SELECT 1 FROM cl_patients WHERE id=?').bind(patientId).first())) return R(400, 'Patient not found.');
+  const items = [];
+  for (const l of lines) {
+    const it = await env.DB.prepare(`SELECT id, name, kind, unit, ${ONHAND} on_hand FROM cl_items i WHERE id=?`).bind(l.item_id).first();
+    if (!it || it.kind !== 'product') return R(400, 'Only stock products can be issued.');
+    items.push({ ...l, it });
+  }
+  const d = new Date(Date.now() + IST).toISOString().slice(2, 10).replace(/-/g, '');
+  const n = await env.DB.prepare("SELECT COUNT(DISTINCT issue_no) n FROM cl_stock_moves WHERE issue_no LIKE ?").bind(`RI-${d}-%`).first();
+  const issueNo = `RI-${d}-${String((n.n || 0) + 1).padStart(2, '0')}`;
+  const reason = [`Issued to ${room.name}`, clean(b.note, 150) || null].filter(Boolean).join(' — ');
+  const short = [];
+  for (const l of items) {
+    if (l.it.on_hand < l.qty) short.push(`${l.it.name} (${r3(l.it.on_hand)} on hand)`);
+    await takeOut(env, me, l.item_id, l.qty, 'use', 'room', room.id, reason, l.batch_id, { room_id: room.id, patient_id: patientId, issue_no: issueNo });
+  }
+  await audit(env, me, 'stock.issue', 'room', room.id, `${issueNo}: ${items.map(l => `${l.it.name} × ${l.qty}`).join(', ')}`.slice(0, 480));
+  return OK({ issue_no: issueNo, short });
+}
+async function roomIssues(env, month, room) {
+  const m = /^\d{4}-\d{2}$/.test(month || '') ? month : new Date(Date.now() + IST).toISOString().slice(0, 7);
+  const roomId = parseInt(room, 10) || null;
+  // created_at is UTC; IST month boundaries are close enough for a monthly view (+5:30 h).
+  const where = `mv.kind IN ('use','use_cancel') AND mv.room_id IS NOT NULL AND substr(datetime(mv.created_at, '+330 minutes'),1,7)=?${roomId ? ' AND mv.room_id=?' : ''}`;
+  const bind = roomId ? [m, roomId] : [m];
+  const { results: issues } = await env.DB.prepare(`SELECT g.issue_no, MIN(g.at) at, g.room_id, r.name room_name, MAX(g.staff_name) staff_name, g.patient_id, p.name patient_name, p.patient_no,
+      MAX(g.reason) reason, MAX(g.voided) voided, group_concat(CASE WHEN g.qty > 0 THEN g.name || ' × ' || printf('%g', g.qty) END, ', ') items, ROUND(SUM(g.cost),2) cost
+    FROM (SELECT mv.issue_no, mv.item_id, i.name, mv.room_id, mv.patient_id, MIN(datetime(mv.created_at, '+330 minutes')) at, MAX(CASE WHEN mv.kind='use' THEN mv.staff_name END) staff_name,
+        MAX(CASE WHEN mv.kind='use' THEN mv.reason END) reason, MAX(mv.kind='use_cancel') voided, SUM(CASE WHEN mv.kind='use' THEN -mv.qty ELSE 0 END) qty, SUM(CASE WHEN mv.kind='use' THEN -mv.qty * IFNULL(mv.unit_cost,0) ELSE 0 END) cost
+      FROM cl_stock_moves mv JOIN cl_items i ON i.id=mv.item_id WHERE ${where} GROUP BY mv.issue_no, mv.item_id) g
+    LEFT JOIN cl_rooms r ON r.id=g.room_id LEFT JOIN cl_patients p ON p.id=g.patient_id
+    GROUP BY g.issue_no ORDER BY at DESC LIMIT 300`).bind(...bind).all();
+  const { results: byItem } = await env.DB.prepare(`SELECT mv.room_id, r.name room_name, i.id item_id, i.name, i.unit, ROUND(SUM(-mv.qty),3) qty, ROUND(SUM(-mv.qty * IFNULL(mv.unit_cost,0)),2) cost
+    FROM cl_stock_moves mv JOIN cl_items i ON i.id=mv.item_id LEFT JOIN cl_rooms r ON r.id=mv.room_id
+    WHERE ${where} GROUP BY mv.room_id, i.id HAVING ABS(SUM(mv.qty)) > 0.0001 ORDER BY r.name, cost DESC`).bind(...bind).all();
+  return { month: m, issues: issues || [], by_item: byItem || [] };
+}
+async function voidIssue(env, me, issueNo, b) {
+  const reason = clean(b.reason, 150);
+  if (reason.length < 4) return R(400, 'Give the reason (e.g. entered twice).');
+  const { results } = await env.DB.prepare('SELECT * FROM cl_stock_moves WHERE issue_no=?').bind(issueNo).all();
+  if (!results || !results.length) return R(404, 'Issue not found.');
+  if (results.some(x => x.kind === 'use_cancel')) return R(400, 'This issue is already voided.');
+  for (const mv of results) {
+    if (mv.batch_id) await env.DB.prepare('UPDATE cl_batches SET qty_left=qty_left+? WHERE id=?').bind(-mv.qty, mv.batch_id).run();
+    await env.DB.prepare('INSERT INTO cl_stock_moves (item_id, batch_id, qty, unit_cost, kind, ref_type, ref_id, reason, staff_id, staff_name, room_id, patient_id, issue_no) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .bind(mv.item_id, mv.batch_id, -mv.qty, mv.unit_cost, 'use_cancel', 'room', mv.room_id, `Void: ${reason}`, me.id, me.name, mv.room_id, mv.patient_id, issueNo).run();
+  }
+  await audit(env, me, 'stock.issue_void', 'room', results[0].room_id, `${issueNo}: ${reason}`);
   return OK();
 }
 
