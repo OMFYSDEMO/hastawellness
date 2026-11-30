@@ -1,4 +1,4 @@
-import { icon } from './icons.js?v=2';
+import { icon } from './icons.js?v=3';
 export { icon };
 
 export const BASE = document.querySelector('meta[name="ems-base"]')?.content || '';

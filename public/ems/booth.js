@@ -1,5 +1,5 @@
 // Outreach booth: campaigns, the 3-minute body check at the booth, the visitor's results screen, and follow-up.
-import { api, esc, icon, toast, modal, formData, busy, field, inp, sel, emptyState, today, addDays, dayDiff, fDay, fDate, fWhen, initials, first, prettyPhone, wa, pill, CLINIC_PHONE } from './core.js?v=14';
+import { api, esc, icon, toast, modal, formData, busy, field, inp, sel, emptyState, today, addDays, dayDiff, fDay, fDate, fWhen, initials, first, prettyPhone, wa, pill, CLINIC_PHONE } from './core.js?v=15';
 import { ACTIVITY, AIMS } from './body.js?v=1';
 
 const HEAT = { hot: ['Hot', 'Wants a trial / consultation now'], warm: ['Warm', 'Interested later, or readings give a reason to follow up'], cold: ['Cold', 'Not interested now'] };

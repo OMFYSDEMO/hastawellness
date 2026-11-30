@@ -2,7 +2,7 @@
 import {
   api, esc, icon, toast, modal, formData, busy, field, inp, sel, emptyState, today, nowLocal, addDays, fDay, fDate, fLong, fTime, fWhen,
   inr, initials, first, prettyPhone, wa, pill, BASE, CLINIC_PHONE,
-} from '../ems/core.js?v=14';
+} from '../ems/core.js?v=15';
 
 const app = document.getElementById('app');
 let ME, B, MAIN, CAT = null;
@@ -949,22 +949,29 @@ function leadModal(after) {
     onMount(el, close) { const b = el.querySelector('[data-save]'); b.onclick = () => busy(b, () => api('/clinic/leads', { method: 'POST', body: formData(el.querySelector('[data-f]')) }), true).then(() => { close(); toast('Lead added'); after && after(); }).catch(e => toast(e.message, true)); } });
 }
 async function viewLeads(s, ch) {
-  const { leads: all } = await api('/clinic/leads?status=' + encodeURIComponent(s));
+  const { leads: all, ig_last: igLast } = await api('/clinic/leads?status=' + encodeURIComponent(s));
   const leads = ch ? all.filter(l => (l.channel || 'website') === ch) : all;
   const chans = [...new Set(all.map(l => l.channel || 'website'))];
   const F = [['open', 'To follow up'], ['booked', 'Booked'], ['not interested', 'Not interested'], ['all', 'All']];
-  MAIN.innerHTML = `<div class="head"><div><h1>Leads</h1><p>Enquiries from the website, Instagram and other channels. EMS enquiries are also in the EMS app.</p></div><div class="acts"><button class="btn gold" data-add>${icon('plus', 18)}Add lead</button></div></div>
+  MAIN.innerHTML = `<div class="head"><div><h1>Leads</h1><p>Enquiries from the website, Instagram and other channels. EMS enquiries are also in the EMS app.</p><p class="small" style="margin-top:4px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">${icon('instagram', 14)} Instagram DMs: ${igLast ? `<b style="color:var(--good)">connected</b> · last message ${esc(fUtc(igLast))}` : '<span class="muted">not connected yet — enter Instagram enquiries with Add lead</span>'}</p></div><div class="acts"><button class="btn gold" data-add>${icon('plus', 18)}Add lead</button></div></div>
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px"><div class="seg">${F.map(([k, l]) => `<button data-s="${esc(k)}" class="${k === s ? 'on' : ''}">${l}</button>`).join('')}</div>
       ${chans.length > 1 || ch ? sel('ch', [['', 'All channels'], ...chans.map(c => [c, CHANNEL[c] || c])], ch || '', 'data-ch style="width:auto;height:36px"') : ''}</div>
     <section class="panel flush"><div class="rows">${leads.length ? leads.map(l => `<div class="row" style="flex-wrap:wrap"><span class="avatar">${esc(initials(l.name))}</span><div class="grow" style="min-width:220px"><b>${esc(l.name)} ${l.status === 'new' ? pill('new', 'New') : ''}${chTag(l.channel)}</b>
-        <span>${esc(l.interest || 'Not specified')}${l.concern ? ' — ' + esc(l.concern) : ''}</span><span class="small muted">${esc(l.created_at ? fWhen(new Date(new Date(l.created_at).getTime() + 330 * 60000).toISOString().slice(0, 16)) : '')} · ${esc(l.source || '')}${l.preferred_date ? ' · prefers ' + esc(l.preferred_date) : ''}${l.timing ? ' · ' + esc(l.timing) : ''}</span></div>
-      <a class="btn sm ghost icon" href="tel:${esc(l.phone)}" aria-label="Call">${icon('phone', 16)}</a><a class="btn sm ghost icon" href="${wa(l.phone, `Hello ${first(l.name)}, this is Hasta Wellness about your enquiry.`)}" target="_blank" rel="noopener" aria-label="WhatsApp">${icon('message-circle', 16)}</a>
+        <span style="display:block">${esc(l.interest || 'Not specified')}${l.concern ? ' — ' + esc(l.concern) : ''}</span><span class="small muted" style="display:block">${esc(l.created_at ? fWhen(new Date(new Date(l.created_at).getTime() + 330 * 60000).toISOString().slice(0, 16)) : '')} · ${esc(l.source || '')}${l.ig_username ? ' · @' + esc(l.ig_username) : ''}${l.preferred_date ? ' · prefers ' + esc(l.preferred_date) : ''}${l.timing ? ' · ' + esc(l.timing) : ''}</span>
+        ${l.ig_id && l.notes ? `<details class="small" style="margin-top:4px"><summary style="cursor:pointer;color:var(--teal)">Messages (${l.notes.split('\n').length})</summary><div style="white-space:pre-wrap;margin-top:4px;color:var(--ink)">${esc(l.notes)}</div></details>` : ''}</div>
+      ${l.ig_username ? `<a class="btn sm ghost" href="https://ig.me/m/${encodeURIComponent(l.ig_username)}" target="_blank" rel="noopener">${icon('instagram', 15)}Reply on Instagram</a>` : l.ig_id ? `<a class="btn sm ghost" href="https://www.instagram.com/direct/inbox/" target="_blank" rel="noopener">${icon('instagram', 15)}Instagram inbox</a>` : ''}
+      ${l.phone ? `<a class="btn sm ghost icon" href="tel:${esc(l.phone)}" aria-label="Call">${icon('phone', 16)}</a><a class="btn sm ghost icon" href="${wa(l.phone, `Hello ${first(l.name)}, this is Hasta Wellness about your enquiry.`)}" target="_blank" rel="noopener" aria-label="WhatsApp">${icon('message-circle', 16)}</a>` : ''}
+      <button class="btn sm ghost${l.phone ? ' icon' : ''}" data-edit="${l.id}" aria-label="Edit name and mobile" title="Edit name and mobile">${icon('pencil', 15)}${l.phone ? '' : 'Add mobile'}</button>
       ${l.patient_id ? `<a class="btn sm ghost" href="#/patient/${l.patient_id}">Open patient</a>` : `<button class="btn sm gold" data-conv="${l.id}">${icon('user-plus', 15)}Add as patient</button>`}
       <select class="in" data-st="${l.id}" style="width:auto;height:32px">${['new', 'contacted', 'booked', 'not interested'].map(x => `<option${x === l.status ? ' selected' : ''}>${x}</option>`).join('')}</select></div>`).join('') : emptyState('inbox', 'No leads here.')}</div></section>`;
   MAIN.querySelectorAll('[data-s]').forEach(b => b.onclick = () => go('#/leads?s=' + encodeURIComponent(b.dataset.s) + (ch ? '&ch=' + encodeURIComponent(ch) : '')));
   const chs = MAIN.querySelector('[data-ch]'); if (chs) chs.onchange = () => go('#/leads?s=' + encodeURIComponent(s) + (chs.value ? '&ch=' + encodeURIComponent(chs.value) : ''));
   MAIN.querySelector('[data-add]').onclick = () => leadModal(() => go('#/leads?s=open&t=' + Date.now()));
   MAIN.querySelectorAll('[data-st]').forEach(x => x.onchange = () => api('/clinic/leads/' + x.dataset.st, { method: 'PUT', body: { status: x.value } }).then(() => toast('Updated')).catch(e => toast(e.message, true)));
+  MAIN.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => { const l = leads.find(x => x.id === +b.dataset.edit);
+    modal({ title: 'Edit lead', body: `<form data-f class="stack" style="gap:12px">${field('Name', inp('name', l.name, 'maxlength="80"'))}${field('Mobile number', inp('phone', l.phone || '', 'type="tel" maxlength="20" placeholder="Ask for it in the reply"'))}</form>`,
+      actions: '<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Save</button>',
+      onMount(el, close) { const sv = el.querySelector('[data-save]'); sv.onclick = () => busy(sv, () => api('/clinic/leads/' + l.id, { method: 'PUT', body: formData(el.querySelector('[data-f]')) }), true).then(() => { close(); toast('Saved'); route(); }).catch(e => toast(e.message, true)); } }); });
   MAIN.querySelectorAll('[data-conv]').forEach(b => b.onclick = () => { const l = leads.find(x => x.id === +b.dataset.conv); patientModal({ name: l.name, phone: String(l.phone || '').replace(/\D/g, '').slice(-10), lead_id: l.id }, p => go('#/patient/' + p.id)); });
 }
 

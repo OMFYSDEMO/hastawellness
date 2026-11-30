@@ -124,9 +124,9 @@ function shell(base) {
 <link rel="icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=11">
-<link rel="modulepreload" href="/clinic/app.js?v=43"><link rel="modulepreload" href="/ems/core.js?v=14">
+<link rel="modulepreload" href="/clinic/app.js?v=44"><link rel="modulepreload" href="/ems/core.js?v=15">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/clinic/app.js?v=43"></script></body></html>`;
+<script type="module" src="/clinic/app.js?v=44"></script></body></html>`;
 }
 
 // Attendance screen for the clinic desktop: shows the rotating clock-in QR code.
@@ -237,7 +237,7 @@ async function route(request, env, url, p, base) {
     if (!canManage(me)) return api({ ok: false, error: 'Managers or admins only.' }, 403);
     return done(await (r[2] === 'move' ? moveLegacyPayment : resolveLegacyPayment)(env, me, +r[1], b));
   }
-  if (p === '/leads' && m === 'GET') return api({ ok: true, leads: await leads(env, q('status') || 'open') });
+  if (p === '/leads' && m === 'GET') return api({ ok: true, leads: await leads(env, q('status') || 'open'), ig_last: (await env.DB.prepare("SELECT value FROM cl_settings WHERE key='ig_last_event'").first().catch(() => null))?.value || null });
   if ((r = p.match(/^\/leads\/(\d+)$/)) && m === 'PUT') return done(await updateLead(env, me, +r[1], b));
   if (p === '/leads' && m === 'POST') return done(await addLead(env, me, b));
 
@@ -686,6 +686,14 @@ async function addLead(env, me, b) {
   return OK({ id: res.meta.last_row_id });
 }
 async function updateLead(env, me, id, b) {
+  // Name and mobile can be filled in later (an Instagram enquiry usually starts without a number).
+  if (b.name !== undefined || b.phone !== undefined) {
+    const name = clean(b.name, 80), phone = b.phone ? normalisePhone(b.phone) : '';
+    if (b.phone && !phone) return R(400, 'Enter a valid mobile number.');
+    if (name.length < 2) return R(400, 'Enter the name.');
+    await env.DB.prepare("UPDATE leads SET name=?, phone=CASE WHEN ?<>'' THEN ? ELSE phone END, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?").bind(name, phone, phone, id).run();
+    if (!b.status) return OK();
+  }
   const st = ['new', 'contacted', 'booked', 'not interested'].includes(b.status) ? b.status : null;
   if (!st) return R(400, 'Choose a status.');
   await env.DB.prepare('UPDATE leads SET status=?, notes=COALESCE(?, notes) WHERE id=?').bind(st, nz(clean(b.notes, 500)), id).run();

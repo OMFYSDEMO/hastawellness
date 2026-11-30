@@ -3,10 +3,10 @@ import {
   measureSeries, dietView, DIETS, SCREENING, today, nowLocal, addDays, dayDiff, fDay, fDate, fWeekday, fLong, fTime, fWhen, inr, kg, initials, first,
   ageFrom, prettyPhone, wa, pill, KIND_LABEL, APP_URL, BASE,
   includesText, PROGRAMME_LABEL, ADM_LABEL, admState, admPill, admSteps, letterBox, screeningForm, readScreening, sigPad,
-  toIn, cmIn, ftIn, lenField, wireLen, lenToCm, journeyPanel, photoPanel, wirePhotoPanel, progressCardLinks } from './core.js?v=14';
+  toIn, cmIn, ftIn, lenField, wireLen, lenToCm, journeyPanel, photoPanel, wirePhotoPanel, progressCardLinks } from './core.js?v=15';
 import { bodyComp, latestMerged, nutritionTargets, suggestDiets, defaultAim, TAPE, BIA, ACTIVITY, AIMS, FOOD_PREF } from './body.js?v=1';
-import { viewAcademy } from './academy.js?v=17';
-import { viewBooth } from './booth.js?v=2';
+import { viewAcademy } from './academy.js?v=18';
+import { viewBooth } from './booth.js?v=3';
 
 let ME, APP, MAIN, BADGES = {}, TEAM = null, UNITS = [], ALL_UNITS = [], UNIT = null, SKILLS = {}, MACHINES = [], CATEGORIES = [];
 const machineName = id => (MACHINES.find(m => m.id === id) || {}).name || 'Unknown machine';
@@ -1346,7 +1346,7 @@ async function viewWeekly() {
 }
 
 async function viewQuestDemo() {
-  const C = await import('./client.js?v=16');
+  const C = await import('./client.js?v=17');
   let step = 0, profile = 'green', view = 'home', extra = { meals: [] }, data = null, forced = false;
   MAIN.innerHTML = `<div class="head"><div><h1>Hasta Quest — client demo</h1><p>Walk a client through how the game works. This is a sample client; nothing is saved.</p></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap"><div class="seg" data-prof>${[['green', 'On track'], ['amber', 'Slipping'], ['red', 'Off track']].map(([k, l]) => `<button data-p="${k}">${l}</button>`).join('')}</div><button class="btn ghost" data-reset>${icon('refresh-cw', 16)}Reset</button></div></div>
