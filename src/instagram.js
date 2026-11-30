@@ -20,9 +20,16 @@ export async function handleInstagram(request, env, url, ctx) {
     return ok ? new Response(url.searchParams.get('hub.challenge') || '', { headers: { 'content-type': 'text/plain' } }) : new Response('Forbidden', { status: 403 });
   }
   if (request.method !== 'POST') return new Response('Method not allowed', { status: 405 });
-  if (!env.IG_APP_SECRET) return new Response('Not configured', { status: 503 });
-  const raw = await request.text();
-  if (!(await validSignature(env.IG_APP_SECRET, raw, request.headers.get('x-hub-signature-256')))) return new Response('Bad signature', { status: 401 });
+  // Instagram-login apps sign with the Instagram app secret, Facebook-login apps with the Meta app secret — accept either.
+  const secrets = [env.IG_APP_SECRET, env.META_APP_SECRET].filter(Boolean);
+  if (!secrets.length) return new Response('Not configured', { status: 503 });
+  const raw = await request.text(), header = request.headers.get('x-hub-signature-256');
+  let good = false;
+  for (const sct of secrets) if (await validSignature(sct, raw, header)) { good = true; break; }
+  if (!good) {
+    await env.DB.prepare("INSERT INTO cl_settings (key, value) VALUES ('ig_last_error', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(`${new Date().toISOString()} signature did not match`).run().catch(() => {});
+    return new Response('Bad signature', { status: 401 });
+  }
   let payload; try { payload = JSON.parse(raw); } catch { return new Response('Bad JSON', { status: 400 }); }
   ctx.waitUntil(processEvents(env, payload, url.origin).catch(e => console.error('instagram webhook', e && e.stack || e)));
   return json({ ok: true });
