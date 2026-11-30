@@ -19,7 +19,7 @@ async function team(fresh = false) { if (!TEAM || fresh) TEAM = (await api('/sta
 const coachOptions = (list, value) => [['', 'Not allocated']].concat(list.map(t => [t.id, t.name + (t.role === 'admin' ? ' (admin)' : '')]));
 const NAV = [
   ['', 'layout-dashboard', 'Dashboard'], ['schedule', 'calendar-days', 'Schedule'], ['clients', 'users', 'Clients'],
-  ['rota', 'clock', 'Rota'], ['leads', 'inbox', 'Website leads', 'new_leads'], ['booth', 'flag', 'Outreach booth'], ['reminders', 'bell', 'Follow-ups', 'reminders'], ['weekly', 'message-circle', 'Weekly check-ins'], ['payments', 'wallet', 'Payments'], ['quest', 'trophy', 'Quest demo'], ['academy', 'graduation-cap', 'Academy'],
+  ['rota', 'clock', 'Rota'], ['leads', 'inbox', 'Leads', 'new_leads'], ['booth', 'flag', 'Outreach booth'], ['reminders', 'bell', 'Follow-ups', 'reminders'], ['weekly', 'message-circle', 'Weekly check-ins'], ['payments', 'wallet', 'Payments'], ['quest', 'trophy', 'Quest demo'], ['academy', 'graduation-cap', 'Academy'],
 ];
 
 export function mount(app, me) {
@@ -828,7 +828,8 @@ async function viewLeads(q) {
   const scope = q.get('scope') || 'ems', status = q.get('status') || 'open';
   const { leads } = await api(U(`/staff/leads?scope=${scope}&status=${encodeURIComponent(status)}`));
   MAIN.innerHTML = `
-    <div class="head"><div><h1>Website leads</h1><p>Enquiries from hastawellnessclinic.com and the EMS sign-in page. Book a consultation or add them as a client.</p></div></div>
+    <div class="head"><div><h1>Leads</h1><p>Enquiries from the website, the EMS sign-in page, Instagram, calls and walk-ins. Book a consultation or add them as a client.</p></div>
+      <div class="acts"><button class="btn gold" data-addlead>${icon('plus', 18)}Add lead</button></div></div>
     <div class="toolbar"><div class="seg">${[['ems', 'EMS & weight'], ['all', 'All services']].map(([k, l]) => `<button data-scope="${k}" class="${k === scope ? 'on' : ''}">${l}</button>`).join('')}</div>
       <div class="seg">${[['open', 'To follow up'], ['booked', 'Booked'], ['not interested', 'Not interested'], ['all', 'All']].map(([k, l]) => `<button data-status="${k}" class="${k === status ? 'on' : ''}">${l}</button>`).join('')}</div></div>
     <section class="panel flush"><div class="rows">${leads.length ? leads.map(l => `<div class="row" style="align-items:flex-start;flex-wrap:wrap">
@@ -847,6 +848,18 @@ async function viewLeads(q) {
     <p class="small muted" style="margin-top:10px">Website leads are kept for 90 days. Once someone becomes a client, their record here stays with them.</p>`;
   const setQ = (k, v) => { const p = new URLSearchParams(q); p.set(k, v); location.hash = '#/leads?' + p; };
   MAIN.querySelectorAll('[data-scope]').forEach(b => b.addEventListener('click', () => setQ('scope', b.dataset.scope)));
+  MAIN.querySelector('[data-addlead]').addEventListener('click', () => {
+    const { el, close } = modal({ title: 'Add EMS lead', body: `<form class="grid2" data-f>
+        <div style="grid-column:1/-1">${field('Where did the enquiry come from?', sel('channel', [['', 'Choose…'], ['instagram', 'Instagram (DM or comment)'], ['whatsapp', 'WhatsApp'], ['phone', 'Phone call'], ['walk-in', 'Walk-in'], ['referral', 'Referral'], ['facebook', 'Facebook'], ['google', 'Google'], ['event', 'Event / booth'], ['other', 'Other']], ''))}</div>
+        ${field('Name', inp('name', '', 'maxlength="80"'))}${field('Mobile', inp('phone', '', 'type="tel" inputmode="tel"'))}
+        <div style="grid-column:1/-1">${field('What they asked about', inp('concern', '', 'maxlength="200" placeholder="e.g. Belly fat, wants evening sessions, asked price on Instagram"'))}</div>
+        ${field('Preferred date', inp('preferred_date', '', 'type="date"'))}${field('Best time to call', inp('timing', '', 'maxlength="60" placeholder="e.g. after 6 pm"'))}
+        ${UNITS.length > 1 ? field('Studio', sel('unit_id', [['', 'Choose…'], ...UNITS.map(u => [u.id, u.name])], '')) : ''}
+        <div style="grid-column:1/-1">${field('Notes', inp('notes', '', 'maxlength="400" placeholder="e.g. Instagram @username"'))}</div></form>`,
+      actions: '<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Add lead</button>' });
+    el.querySelector('[data-save]').addEventListener('click', e => busy(e.currentTarget, () => api('/staff/leads', { method: 'POST', body: formData(el.querySelector('[data-f]')) }))
+      .then(() => { close(); toast('Lead added'); reload(); refreshBadges && refreshBadges(); }).catch(() => {}));
+  });
   MAIN.querySelectorAll('[data-status]').forEach(b => b.addEventListener('click', () => setQ('status', b.dataset.status)));
   const L = id => leads.find(l => l.id === +id);
   MAIN.querySelectorAll('[data-consult]').forEach(b => b.addEventListener('click', () => bookModal({ lead: L(b.dataset.consult), kind: 'consultation', after: () => { refreshBadges(); reload(); } })));

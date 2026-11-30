@@ -187,7 +187,7 @@ function shell(base) {
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ems/app.css?v=14">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/ems/app.js?v=26"></script></body></html>`;
+<script type="module" src="/ems/app.js?v=27"></script></body></html>`;
 }
 
 /* ---------------- Router ---------------- */
@@ -416,6 +416,7 @@ async function route(request, env, url, ctx, base, p) {
   if (p === '/staff/booth' && m === 'POST') return BOOTH.boothCheck(env, me, body);
   if ((r = p.match(/^\/staff\/booth\/(\d+)$/)) && m === 'PUT') return BOOTH.markBooth(env, +r[1], body);
   if (p === '/staff/leads' && m === 'GET') return listLeads(env, url, sc, scope);
+  if (p === '/staff/leads' && m === 'POST') return addEmsLead(env, me, body, scope);
   if ((r = p.match(/^\/staff\/leads\/(\d+)$/)) && m === 'PUT') return updateLead(env, +r[1], body);
   if ((r = p.match(/^\/staff\/leads\/(\d+)\/convert$/)) && m === 'POST') return convertLead(env, me, +r[1], body, sc);
   if (p === '/staff/reminders' && m === 'GET') return api({ ok: true, reminders: await reminders(env, sc) });
@@ -1342,6 +1343,23 @@ async function logReminder(env, me, b) {
 
 /* ---------------- Leads (from the website) ---------------- */
 
+// An EMS enquiry that came in by Instagram, WhatsApp, phone or walk-in, entered by staff.
+const EMS_LEAD_CHANNELS = ['instagram', 'whatsapp', 'phone', 'walk-in', 'referral', 'facebook', 'google', 'event', 'other'];
+async function addEmsLead(env, me, b, scope) {
+  const name = clean(b.name, 80), phone = normalisePhone(b.phone);
+  const channel = EMS_LEAD_CHANNELS.includes(b.channel) ? b.channel : null;
+  if (name.length < 2) return json({ ok: false, error: 'Enter the name.' }, 400);
+  if (!phone) return json({ ok: false, error: 'Enter a valid mobile number.' }, 400);
+  if (!channel) return json({ ok: false, error: 'Choose where the enquiry came from.' }, 400);
+  const prev = await env.DB.prepare("SELECT id, name FROM leads WHERE substr(replace(phone,'+',''),-10)=? AND status IN ('new','contacted') ORDER BY id DESC LIMIT 1").bind(phone.replace(/\D/g, '').slice(-10)).first();
+  if (prev) return json({ ok: false, error: `${prev.name} already has an open enquiry with this number.` }, 409);
+  const unit = parseInt(b.unit_id, 10);
+  const unitId = scope.units.includes(unit) ? unit : (scope.units.length === 1 ? scope.units[0] : null);
+  const notes = [clean(b.notes, 400), `Added by ${me.name}`].filter(Boolean).join('\n');
+  const r = await env.DB.prepare("INSERT INTO leads (source, request_type, name, phone, interest, concern, timing, preferred_date, page, channel, unit_id, notes) VALUES ('staff','Enquiry',?,?,'EMS & Weight Management',?,?,?,'ems app',?,?,?)")
+    .bind(name, phone, nz(clean(b.concern, 200)), nz(clean(b.timing, 60)), isDate(b.preferred_date) ? b.preferred_date : null, channel, unitId, notes).run();
+  return json({ ok: true, id: r.meta.last_row_id });
+}
 async function listLeads(env, url, sc, unitScope) {
   const scope = url.searchParams.get('scope') === 'all' ? '' : "AND (l.interest LIKE '%EMS%' OR l.interest LIKE '%eight%' OR l.source='ems portal')";
   const status = url.searchParams.get('status') || 'open';
