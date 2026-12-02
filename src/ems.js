@@ -13,6 +13,7 @@
 
 import { json, sameOrigin, clean, nz, normalisePhone, h, sha256, notify, leadChannel } from './util.js';
 import * as AC from './academy.js';
+import * as LFU from './leadfu.js';
 import * as ADM from './admissions.js';
 import * as BR from './batchrun.js';
 import { listUnits, getUnit, publicUnit, scopeOf, selectedUnits, unitSlots, allocate, routeUnit, saveUnit, unitDetail, saveShift, saveLeave, settlement, unitStats, SKILLS, listMachines, saveMachine, listCertifications, certify, revokeCert, MACHINE_CATEGORIES } from './units.js';
@@ -187,7 +188,7 @@ function shell(base) {
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ems/app.css?v=14">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/ems/app.js?v=27"></script></body></html>`;
+<script type="module" src="/ems/app.js?v=28"></script></body></html>`;
 }
 
 /* ---------------- Router ---------------- */
@@ -418,6 +419,8 @@ async function route(request, env, url, ctx, base, p) {
   if (p === '/staff/leads' && m === 'GET') return listLeads(env, url, sc, scope);
   if (p === '/staff/leads' && m === 'POST') return addEmsLead(env, me, body, scope);
   if ((r = p.match(/^\/staff\/leads\/(\d+)$/)) && m === 'PUT') return updateLead(env, +r[1], body);
+  if ((r = p.match(/^\/staff\/leads\/(\d+)\/followups$/)) && m === 'GET') { const d = await LFU.listFollowups(env, +r[1]); return d ? api({ ok: true, ...d }) : api({ ok: false, error: 'Not found' }, 404); }
+  if ((r = p.match(/^\/staff\/leads\/(\d+)\/followups$/)) && m === 'POST') { const x = await LFU.addFollowup(env, me, +r[1], body); return x.error ? api({ ok: false, error: x.error }, x.status || 400) : api(x); }
   if ((r = p.match(/^\/staff\/leads\/(\d+)\/convert$/)) && m === 'POST') return convertLead(env, me, +r[1], body, sc);
   if (p === '/staff/reminders' && m === 'GET') return api({ ok: true, reminders: await reminders(env, sc) });
   if (p === '/staff/reminders/log' && m === 'POST') return logReminder(env, me, body);
@@ -1295,9 +1298,11 @@ async function reminders(env, sc) {
        (SELECT COUNT(*) FROM ems_appointments a WHERE a.client_id=c.id AND a.status='booked' AND a.start_at >= ?) upcoming,
        (SELECT MAX(measured_on) FROM ems_measurements m WHERE m.client_id=c.id) last_meas
        FROM ems_clients c WHERE c.status='active' AND IFNULL(c.home_unit_id,1) IN (${U})`, now),
-    q(`SELECT id, name, phone, created_at, interest FROM leads WHERE status='new' AND (interest LIKE '%EMS%' OR interest LIKE '%eight%' OR source='ems portal') AND (unit_id IS NULL OR unit_id IN (${U}))
+    q(`SELECT id, name, phone, created_at, interest FROM leads WHERE status='new' AND next_followup IS NULL AND (interest LIKE '%EMS%' OR interest LIKE '%eight%' OR source='ems portal') AND (unit_id IS NULL OR unit_id IN (${U}))
        AND created_at < strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 hours') ORDER BY id DESC LIMIT 20`),
   ]);
+  const leadFu = await q(`SELECT l.id, l.name, l.phone, l.interest, l.next_followup, l.followup_note, l.status FROM leads l WHERE ${LFU.DUE_SQL}
+       AND (l.interest LIKE '%EMS%' OR l.interest LIKE '%eight%' OR l.source='ems portal') AND (l.unit_id IS NULL OR l.unit_id IN (${U})) ORDER BY l.next_followup LIMIT 40`);
   const done = new Set(logged.map(l => `${l.kind}:${l.ref}`));
   const push = r => { if (!done.has(`${r.kind}:${r.ref}`)) out.push(r); };
 
@@ -1326,6 +1331,9 @@ async function reminders(env, sc) {
     else if (a.status === 'client_consent') push({ kind: 'admission', ref: `${a.id}:sign`, priority: 1, client_id: a.cid, name: a.name, phone: a.phone, title: 'Admission: waiting for the client to sign consent', step: 'sign' });
     else push({ kind: 'admission', ref: `${a.id}:renew`, priority: 2, client_id: a.cid, name: a.name, phone: a.phone, title: `Admission ${a.valid_until < t ? 'expired' : 'expires'} ${fmtDay(a.valid_until)} — renew screening and consent`, step: 'renew' });
   }
+  // Not filtered by the reminder log: it stays until someone logs the follow-up (which moves or clears the date).
+  for (const l of leadFu) out.push({ kind: 'leadfu', ref: `${l.id}:${l.next_followup}`, priority: 1, lead_id: l.id, name: l.name, phone: l.phone, status: l.status, next_followup: l.next_followup,
+    title: `Lead follow-up ${l.next_followup < t ? 'overdue since ' + fmtDay(l.next_followup) : 'due today'}${l.followup_note ? ' — ' + l.followup_note : ''}` });
   for (const l of leads) push({ kind: 'lead', ref: String(l.id), priority: 1, lead_id: l.id, name: l.name, phone: l.phone, title: `New enquiry not contacted · ${l.interest || 'EMS'}` });
   out.sort((a, b) => a.priority - b.priority);
   return out;
@@ -1366,13 +1374,16 @@ async function listLeads(env, url, sc, unitScope) {
   let sw = '';
   const binds = [];
   if (status === 'open') sw = "AND l.status IN ('new','contacted')";
+  else if (status === 'due') sw = 'AND ' + LFU.DUE_SQL;
   else if (LEAD_STATUSES.includes(status)) { sw = 'AND l.status=?'; binds.push(status); }
   const { results } = await env.DB.prepare(`SELECT l.*,
     (SELECT id FROM ems_clients c WHERE substr(c.phone,-10)=substr(l.phone,-10) AND c.status != 'deleted') client_id,
     (SELECT MIN(start_at) FROM ems_appointments a WHERE a.lead_id=l.id AND a.status='booked') booked_at
     , (SELECT name FROM ems_units u WHERE u.id=l.unit_id) unit_name
-    FROM leads l WHERE 1=1 ${scope} ${sw} AND (l.unit_id IN (${sc.sql}) ${sc.one ? '' : 'OR l.unit_id IS NULL'}) ORDER BY l.id DESC LIMIT 200`).bind(...binds).all();
-  return api({ ok: true, leads: results });
+    , (SELECT IFNULL(f.staff_name,'') || '|' || IFNULL(f.method,'') || '|' || IFNULL(f.outcome,'') || '|' || IFNULL(f.note,'') FROM lead_followups f WHERE f.lead_id=l.id ORDER BY f.id DESC LIMIT 1) last_fu
+    FROM leads l WHERE 1=1 ${scope} ${sw} AND (l.unit_id IN (${sc.sql}) ${sc.one ? '' : 'OR l.unit_id IS NULL'}) ORDER BY ${status === 'due' ? 'l.next_followup, l.id' : 'l.id DESC'} LIMIT 200`).bind(...binds).all();
+  const due = await env.DB.prepare(`SELECT COUNT(*) n FROM leads l WHERE ${LFU.DUE_SQL} ${scope} AND (l.unit_id IN (${sc.sql}) ${sc.one ? '' : 'OR l.unit_id IS NULL'})`).first();
+  return api({ ok: true, leads: results, due: due ? due.n : 0 });
 }
 
 async function updateLead(env, id, b) {

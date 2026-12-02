@@ -1,3 +1,4 @@
+import { purgeFollowups } from './leadfu.js';
 import { PAGES } from './pages.js';
 import { purgeBooth } from './booth.js';
 import { handleInstagram, purgeIgSeen } from './instagram.js';
@@ -80,8 +81,9 @@ export default {
   async scheduled(event, env, ctx) {
     const days = parseInt(env.LEAD_RETENTION_DAYS || '90', 10);
     const r = await env.DB.prepare(
-      "DELETE FROM leads WHERE created_at < strftime('%Y-%m-%dT%H:%M:%SZ','now', ?)"
+      "DELETE FROM leads WHERE created_at < strftime('%Y-%m-%dT%H:%M:%SZ','now', ?) AND NOT (status IN ('new','contacted') AND next_followup >= date('now','+330 minutes'))"
     ).bind(`-${days} days`).run();
+    await purgeFollowups(env).catch(e => console.error('lead follow-up purge', e));
     await purgeBooth(env, days).catch(e => console.error('booth purge', e));
     await purgeIgSeen(env).catch(e => console.error('ig purge', e));
     console.log('Lead retention clean-up removed', r.meta && r.meta.changes, 'rows');

@@ -23,6 +23,7 @@ import { docsRoute, uploadDocFile } from './docs.js';
 import * as EXP from './expenses.js';
 import { disciplineRoute } from './discipline.js';
 import { dutyRoute } from './duty.js';
+import * as LFU from './leadfu.js';
 import { emsForPatient, link as emsLink, unlink as emsUnlink, recheck as emsRecheck, billPackage, legacyPayments, moveLegacyPayment, resolveLegacyPayment, emsAppointments, emsAlerts, markEmsAppt } from './emslink.js';
 
 /* ---------------- helpers ---------------- */
@@ -124,9 +125,9 @@ function shell(base) {
 <link rel="icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=11">
-<link rel="modulepreload" href="/clinic/app.js?v=44"><link rel="modulepreload" href="/ems/core.js?v=15">
+<link rel="modulepreload" href="/clinic/app.js?v=45"><link rel="modulepreload" href="/ems/core.js?v=15">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/clinic/app.js?v=44"></script></body></html>`;
+<script type="module" src="/clinic/app.js?v=45"></script></body></html>`;
 }
 
 // Attendance screen for the clinic desktop: shows the rotating clock-in QR code.
@@ -237,7 +238,10 @@ async function route(request, env, url, p, base) {
     if (!canManage(me)) return api({ ok: false, error: 'Managers or admins only.' }, 403);
     return done(await (r[2] === 'move' ? moveLegacyPayment : resolveLegacyPayment)(env, me, +r[1], b));
   }
-  if (p === '/leads' && m === 'GET') return api({ ok: true, leads: await leads(env, q('status') || 'open'), ig_last: (await env.DB.prepare("SELECT value FROM cl_settings WHERE key='ig_last_event'").first().catch(() => null))?.value || null });
+  if ((r = p.match(/^\/leads\/(\d+)\/followups$/)) && m === 'GET') { const d = await LFU.listFollowups(env, +r[1]); return d ? api({ ok: true, ...d }) : api({ ok: false, error: 'Not found' }, 404); }
+  if ((r = p.match(/^\/leads\/(\d+)\/followups$/)) && m === 'POST') { const x = await LFU.addFollowup(env, me, +r[1], b); return x.error ? api({ ok: false, error: x.error }, x.status || 400) : api(x); }
+  if ((r = p.match(/^\/leads\/(\d+)\/next$/)) && m === 'PUT') return api(await LFU.setNext(env, +r[1], b));
+  if (p === '/leads' && m === 'GET') return api({ ok: true, leads: await leads(env, q('status') || 'open'), counts: await leadCounts(env), ig_last: (await env.DB.prepare("SELECT value FROM cl_settings WHERE key='ig_last_event'").first().catch(() => null))?.value || null });
   if ((r = p.match(/^\/leads\/(\d+)$/)) && m === 'PUT') return done(await updateLead(env, me, +r[1], b));
   if (p === '/leads' && m === 'POST') return done(await addLead(env, me, b));
 
@@ -665,10 +669,18 @@ async function patientDetail(env, id) {
   return { patient: p, appointments: appts, invoices: invs, payments: pays, packages: pkgs, ...bal, ems_client: ems.client && ems.confirmed ? ems.client : null, ems, lead };
 }
 async function leads(env, status) {
-  const where = status === 'all' ? '' : status === 'open' ? "WHERE l.status IN ('new','contacted')" : 'WHERE l.status=?';
-  const { results } = await env.DB.prepare(`SELECT l.*, (SELECT id FROM cl_patients p WHERE p.lead_id=l.id OR (p.phone=substr(replace(replace(l.phone,' ',''),'+',''),-10) AND p.status='active') LIMIT 1) patient_id
-    FROM leads l ${where} ORDER BY l.created_at DESC LIMIT 200`).bind(...(status === 'all' || status === 'open' ? [] : [status])).all();
+  const fixed = { all: '', open: "WHERE l.status IN ('new','contacted')", due: 'WHERE ' + LFU.DUE_SQL };
+  const where = status in fixed ? fixed[status] : 'WHERE l.status=?';
+  // Due follow-ups: oldest date first. Otherwise newest enquiry first.
+  const order = status === 'due' ? 'l.next_followup, l.id' : 'l.created_at DESC';
+  const { results } = await env.DB.prepare(`SELECT l.*, (SELECT id FROM cl_patients p WHERE p.lead_id=l.id OR (p.phone=substr(replace(replace(l.phone,' ',''),'+',''),-10) AND p.status='active') LIMIT 1) patient_id,
+    (SELECT IFNULL(f.staff_name,'') || '|' || IFNULL(f.method,'') || '|' || IFNULL(f.outcome,'') || '|' || IFNULL(f.note,'') FROM lead_followups f WHERE f.lead_id=l.id ORDER BY f.id DESC LIMIT 1) last_fu
+    FROM leads l ${where} ORDER BY ${order} LIMIT 200`).bind(...(status in fixed ? [] : [status])).all();
   return results || [];
+}
+async function leadCounts(env) {
+  const r = await env.DB.prepare(`SELECT SUM(l.status='new') new, SUM(${LFU.DUE_SQL}) due FROM leads l WHERE l.status IN ('new','contacted')`).first();
+  return { new: (r && r.new) || 0, due: (r && r.due) || 0 };
 }
 // Enquiries that arrive outside the website (Instagram DMs, WhatsApp, calls, walk-ins), entered by staff.
 const LEAD_CHANNELS = ['instagram', 'facebook', 'whatsapp', 'phone', 'walk-in', 'referral', 'google', 'event', 'other'];
@@ -1198,7 +1210,7 @@ async function dashboard(env, me) {
     P(APPT_SELECT + " WHERE a.status='completed' AND (a.closure IS NULL OR (a.closure='billed' AND i.status='draft')) ORDER BY a.start_at DESC LIMIT 100"),
     P('SELECT mode, COALESCE(SUM(amount),0) s, COUNT(*) n FROM cl_payments WHERE paid_on=? AND voided=0 AND legacy=0 GROUP BY mode', d),
     env.DB.prepare(`SELECT COUNT(*) n, COALESCE(SUM(i.total - COALESCE((SELECT SUM(a.amount) FROM cl_allocations a JOIN cl_payments p ON p.id=a.payment_id WHERE a.invoice_id=i.id AND p.voided=0),0)),0) s FROM cl_invoices i WHERE i.status='final' AND i.total - COALESCE((SELECT SUM(a.amount) FROM cl_allocations a JOIN cl_payments p ON p.id=a.payment_id WHERE a.invoice_id=i.id AND p.voided=0),0) > 0.004`),
-    P("SELECT COUNT(*) n FROM leads WHERE status='new'"),
+    P(`SELECT COALESCE(SUM(l.status='new'),0) n, COALESCE(SUM(${LFU.DUE_SQL}),0) due FROM leads l WHERE l.status IN ('new','contacted')`),
     P("SELECT COALESCE(SUM(total - passthrough),0) s FROM cl_invoices WHERE status='final' AND legacy=0 AND invoice_date=?", d),
     ...CASH_SQL.map(q => P(q)),
     ...stockQ, recallQ,
@@ -1209,7 +1221,7 @@ async function dashboard(env, me) {
   const stock = stockAlertsFrom(res.slice(N, N + stockQ.length));
   const recalls = res[N + stockQ.length].results || [];
   return { today: d, appointments: appts.map(a => ({ ...a, planned_items: parse(a.planned_items, []) })), unclosed: open, collections: pays, cash,
-    outstanding: { count: out[0].n, amount: r2(out[0].s) }, new_leads: lds[0].n, billed_today: r2(billed[0].s), stock, recalls };
+    outstanding: { count: out[0].n, amount: r2(out[0].s) }, new_leads: lds[0].n, leads_due: lds[0].due, billed_today: r2(billed[0].s), stock, recalls };
 }
 // Front-desk reminders, checked every minute by the app and shown as a flashing bar until dealt with:
 //  checkin  — booked, 15 min past the start time, not marked arrived (or no-show) — includes the last 14 days

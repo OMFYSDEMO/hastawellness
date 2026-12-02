@@ -7,6 +7,7 @@ import {
 import { bodyComp, latestMerged, nutritionTargets, suggestDiets, defaultAim, TAPE, BIA, ACTIVITY, AIMS, FOOD_PREF } from './body.js?v=1';
 import { viewAcademy } from './academy.js?v=18';
 import { viewBooth } from './booth.js?v=3';
+import { leadFollowModal, fuSummary } from './leadfu.js?v=1';
 
 let ME, APP, MAIN, BADGES = {}, TEAM = null, UNITS = [], ALL_UNITS = [], UNIT = null, SKILLS = {}, MACHINES = [], CATEGORIES = [];
 const machineName = id => (MACHINES.find(m => m.id === id) || {}).name || 'Unknown machine';
@@ -281,6 +282,7 @@ function reminderText(kind, r) {
       : r.step === 'renew' ? `Hi ${n}, your Hasta Wellness programme consent is due for its yearly renewal. Please update your health questionnaire in the app (${APP_URL}#/admission) and we'll arrange a quick review at your next visit.`
       : `Hi ${n}, welcome to Hasta Wellness! Before your programme starts, please fill in the short health questionnaire in the Hasta EMS app: ${APP_URL}#/admission`;
     case 'lead': return `Hi ${n}, thank you for your enquiry about EMS and weight management at Hasta Wellness, Kazhakkoottam. When would be a good time for a consultation with our team?`;
+    case 'leadfu': return `Hi ${n}, this is Hasta Wellness, Kazhakkoottam, following up on your enquiry about EMS and weight management. Would you like to book a consultation? Let us know a day and time that suits you.`;
     case 'pin': return `Hi ${n}, welcome to Hasta EMS! Track your sessions, progress and plan at ${APP_URL}\nSign in with this mobile number and your PIN: ${r.pin}\nYou can change the PIN after signing in.`;
     default: return `Hi ${n}, this is Hasta Wellness.`;
   }
@@ -826,25 +828,26 @@ function tabProfile(el, d, after) {
 
 async function viewLeads(q) {
   const scope = q.get('scope') || 'ems', status = q.get('status') || 'open';
-  const { leads } = await api(U(`/staff/leads?scope=${scope}&status=${encodeURIComponent(status)}`));
+  const { leads, due } = await api(U(`/staff/leads?scope=${scope}&status=${encodeURIComponent(status)}`));
   MAIN.innerHTML = `
     <div class="head"><div><h1>Leads</h1><p>Enquiries from the website, the EMS sign-in page, Instagram, calls and walk-ins. Book a consultation or add them as a client.</p></div>
       <div class="acts"><button class="btn gold" data-addlead>${icon('plus', 18)}Add lead</button></div></div>
     <div class="toolbar"><div class="seg">${[['ems', 'EMS & weight'], ['all', 'All services']].map(([k, l]) => `<button data-scope="${k}" class="${k === scope ? 'on' : ''}">${l}</button>`).join('')}</div>
-      <div class="seg">${[['open', 'To follow up'], ['booked', 'Booked'], ['not interested', 'Not interested'], ['all', 'All']].map(([k, l]) => `<button data-status="${k}" class="${k === status ? 'on' : ''}">${l}</button>`).join('')}</div></div>
+      <div class="seg">${[['due', `Due today${due ? ` (${due})` : ''}`], ['open', 'To follow up'], ['booked', 'Booked'], ['not interested', 'Not interested'], ['all', 'All']].map(([k, l]) => `<button data-status="${k}" class="${k === status ? 'on' : ''}">${l}</button>`).join('')}</div></div>
     <section class="panel flush"><div class="rows">${leads.length ? leads.map(l => `<div class="row" style="align-items:flex-start;flex-wrap:wrap">
       <span class="avatar">${esc(initials(l.name))}</span>
       <div class="grow" style="min-width:220px"><b>${esc(l.name)} ${pill(l.status)}</b>
         <span>${esc(l.interest || 'Not specified')}${l.concern ? ' — ' + esc(l.concern) : ''}</span>
-        <div class="small faint" style="margin-top:2px">${esc(fWhen(new Date(new Date(l.created_at).getTime() + 330 * 60000).toISOString().slice(0, 16)))} · ${esc(l.source)}${l.preferred_date ? ' · prefers ' + esc(fDay(l.preferred_date)) : ''}${l.timing ? ', ' + esc(l.timing) : ''}${l.booked_at ? ' · consultation ' + esc(fWhen(l.booked_at)) : ''}</div></div>
+        <div class="small faint" style="margin-top:2px">${esc(fWhen(new Date(new Date(l.created_at).getTime() + 330 * 60000).toISOString().slice(0, 16)))} · ${esc(l.source)}${l.preferred_date ? ' · prefers ' + esc(fDay(l.preferred_date)) : ''}${l.timing ? ', ' + esc(l.timing) : ''}${l.booked_at ? ' · consultation ' + esc(fWhen(l.booked_at)) : ''}</div>${fuSummary(l)}</div>
       <div class="end">
         <a class="btn sm ghost icon" href="tel:${esc(l.phone)}" aria-label="Call">${icon('phone', 16)}</a>
         <a class="btn sm ghost icon" href="${esc(wa(l.phone, reminderText('lead', l)))}" target="_blank" rel="noopener" data-wa-lead="${l.id}" aria-label="WhatsApp">${icon('message-circle', 16)}</a>
+        <button class="btn sm${l.next_followup && l.next_followup <= today() && ['new', 'contacted'].includes(l.status) ? '' : ' ghost'}" data-fu="${l.id}">${icon('clipboard-check', 16)}Follow-up</button>
         ${l.client_id ? `<a class="btn sm ghost" href="#/clients/${l.client_id}">${icon('user', 16)}Profile</a>` : `<button class="btn sm ghost" data-client="${l.id}">${icon('user-plus', 16)}Add client</button>`}
         <button class="btn sm" data-consult="${l.id}">${icon('calendar-plus', 16)}Book consultation</button>
         ${ALL_UNITS.length > 1 ? `<select class="in" style="height:32px;width:auto;font-size:13px" data-lu="${l.id}" aria-label="Unit"><option value="">Unassigned</option>${ALL_UNITS.filter(u => u.active).map(u => `<option value="${u.id}"${u.id === l.unit_id ? ' selected' : ''}>${esc(u.name)}</option>`).join('')}</select>` : ''}
         <select class="in" style="height:32px;width:auto;font-size:13px" data-st="${l.id}" aria-label="Status">${['new', 'contacted', 'booked', 'not interested'].map(s => `<option value="${s}"${s === l.status ? ' selected' : ''}>${s[0].toUpperCase() + s.slice(1)}</option>`).join('')}</select>
-      </div></div>`).join('') : emptyState('inbox', 'No leads in this view.')}</div></section>
+      </div></div>`).join('') : emptyState(status === 'due' ? 'check-circle' : 'inbox', status === 'due' ? 'No follow-ups due today.' : 'No leads in this view.')}</div></section>
     <p class="small muted" style="margin-top:10px">Website leads are kept for 90 days. Once someone becomes a client, their record here stays with them.</p>`;
   const setQ = (k, v) => { const p = new URLSearchParams(q); p.set(k, v); location.hash = '#/leads?' + p; };
   MAIN.querySelectorAll('[data-scope]').forEach(b => b.addEventListener('click', () => setQ('scope', b.dataset.scope)));
@@ -862,6 +865,7 @@ async function viewLeads(q) {
   });
   MAIN.querySelectorAll('[data-status]').forEach(b => b.addEventListener('click', () => setQ('status', b.dataset.status)));
   const L = id => leads.find(l => l.id === +id);
+  MAIN.querySelectorAll('[data-fu]').forEach(b => b.addEventListener('click', () => leadFollowModal(L(b.dataset.fu), '/staff/leads', () => { refreshBadges(); reload(); })));
   MAIN.querySelectorAll('[data-consult]').forEach(b => b.addEventListener('click', () => bookModal({ lead: L(b.dataset.consult), kind: 'consultation', after: () => { refreshBadges(); reload(); } })));
   MAIN.querySelectorAll('[data-client]').forEach(b => b.addEventListener('click', () => { const l = L(b.dataset.client); clientModal({ name: l.name, phone: l.phone, goal: l.concern, lead_id: l.id }, () => { refreshBadges(); }); }));
   MAIN.querySelectorAll('[data-lu]').forEach(s => s.addEventListener('change', () => api('/staff/leads/' + s.dataset.lu, { method: 'PUT', body: { unit_id: s.value } }).then(() => toast(s.value ? 'Lead assigned to ' + unitName(+s.value) : 'Lead unassigned')).catch(e => toast(e.message, true))));
@@ -874,6 +878,7 @@ async function viewLeads(q) {
 const REM_GROUPS = [
   ['tomorrow', 'calendar-check', 'Appointments tomorrow', 'Send a reminder the evening before to cut no-shows.'],
   ['admission', 'shield-check', 'Admission and consent', 'Questionnaires to fill in, consents waiting for a signature, and admissions due for renewal.'],
+  ['leadfu', 'clipboard-check', 'Lead follow-ups due', 'Enquiries with a follow-up date of today or earlier. Log what happened to clear it.'],
   ['lead', 'inbox', 'New enquiries', 'Website leads not yet contacted.'],
   ['rebook', 'calendar-plus', 'Needs a next booking', 'Clients with sessions left and nothing booked.'],
   ['expiry', 'clock', 'Packages expiring', 'Unused sessions on packages ending within 14 days.'],
@@ -887,13 +892,18 @@ function remRow(r) {
   return `<div class="row" data-rem="${esc(r.kind + '|' + r.ref)}">
     <span class="hic" style="width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:var(--teal-mist);color:var(--teal);flex:none">${icon(g[1], 18)}</span>
     <div class="grow">${r.client_id ? `<a href="#/clients/${r.client_id}" style="text-decoration:none"><b>${esc(r.name)}</b></a>` : `<b>${esc(r.name)}</b>`}<span>${esc(r.title)}</span></div>
-    <div class="end"><a class="btn sm wa" href="${esc(wa(r.phone, reminderText(r.kind, r)))}" target="_blank" rel="noopener" data-send>${icon('message-circle', 16)}<span class="hide-m">WhatsApp</span></a>
-      <button class="btn sm quiet icon" data-done aria-label="Mark done" title="Mark done">${icon('check', 16)}</button></div></div>`;
+    <div class="end">${r.kind === 'leadfu' ? `<a class="btn sm quiet icon" href="tel:${esc(r.phone)}" aria-label="Call">${icon('phone', 16)}</a>` : ''}<a class="btn sm wa" href="${esc(wa(r.phone, reminderText(r.kind, r)))}" target="_blank" rel="noopener" ${r.kind === 'leadfu' ? '' : 'data-send'}>${icon('message-circle', 16)}<span class="hide-m">WhatsApp</span></a>
+      ${r.kind === 'leadfu' ? `<button class="btn sm" data-lfu>${icon('clipboard-check', 16)}<span class="hide-m">Log follow-up</span></button>` : `<button class="btn sm quiet icon" data-done aria-label="Mark done" title="Mark done">${icon('check', 16)}</button>`}</div></div>`;
 }
 
 function bindRemActions(root, list) {
   root.addEventListener('click', e => {
     const row = e.target.closest('[data-rem]');
+    if (row && e.target.closest('[data-lfu]')) {
+      const [, ref] = row.dataset.rem.split('|'); const r = list.find(x => x.kind === 'leadfu' && x.ref === ref);
+      if (r) leadFollowModal({ id: r.lead_id, name: r.name }, '/staff/leads', () => { row.style.opacity = '.45'; row.querySelector('[data-lfu]')?.remove(); refreshBadges(); });
+      return;
+    }
     if (!row || !(e.target.closest('[data-send]') || e.target.closest('[data-done]'))) return;
     const [kind, ref] = row.dataset.rem.split('|');
     const r = list.find(x => x.kind === kind && x.ref === ref);
