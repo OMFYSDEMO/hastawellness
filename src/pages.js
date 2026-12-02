@@ -8,5 +8,6 @@ export const PAGES = [
   "/hair-fall-treatment-trivandrum/",
   "/bridal-skin-care-trivandrum/",
   "/ems-weight-management-kazhakkoottam/",
+  "/new-year-health-check/",
   "/privacy/"
 ];
