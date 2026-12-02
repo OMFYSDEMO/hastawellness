@@ -4,7 +4,7 @@ import {
   inr, initials, first, prettyPhone, wa, pill, BASE, CLINIC_PHONE,
 } from '../ems/core.js?v=15';
 import { leadFollowModal, fuSummary } from '../ems/leadfu.js?v=1';
-import { viewShop } from './shop.js?v=1';
+import { viewShop } from './shop.js?v=2';
 
 const app = document.getElementById('app');
 let ME, B, MAIN, CAT = null;

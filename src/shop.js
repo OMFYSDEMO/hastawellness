@@ -54,6 +54,9 @@ function publicItem(i) {
 
 /* ---------------- Razorpay ---------------- */
 const keysOk = env => !!(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET);
+// Managers can pause checkout from the clinic app (cl_settings.shop_paused = '1') without removing the keys.
+async function paused(env) { const r = await env.DB.prepare("SELECT value FROM cl_settings WHERE key='shop_paused'").first().catch(() => null); return !!(r && r.value === '1'); }
+async function shopOpen(env) { return keysOk(env) && !(await paused(env)); }
 async function rzp(env, method, path, body) {
   const res = await fetch(`https://api.razorpay.com/v1${path}`, { method, headers: { authorization: 'Basic ' + btoa(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`), 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
   let data = null; try { data = await res.json(); } catch {}
@@ -79,7 +82,7 @@ export async function handleShopApi(request, env, url, ctx, path) {
 }
 
 async function createOrder(request, env, url, b) {
-  if (!keysOk(env)) return json({ ok: false, error: 'Online payment is not switched on yet. Please call or WhatsApp the clinic to book.' }, 503);
+  if (!(await shopOpen(env))) return json({ ok: false, error: 'Online payment is not switched on yet. Please call or WhatsApp the clinic to book.' }, 503);
   if (b.company) return json({ ok: false, error: 'Invalid request' }, 400);
   if (b.consent !== true) return json({ ok: false, error: 'Please accept the terms and refund policy.' }, 400);
   const name = clean(b.name, 80), phone = normalisePhone(b.phone), email = clean(b.email, 120);
@@ -212,7 +215,7 @@ const SHOP_CSS = `.shopbar{display:flex;flex-wrap:wrap;gap:8px;margin:22px 0 8px
 .paynote{font-size:12px;color:var(--muted);margin-top:10px}.pill{display:inline-block;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:700}`;
 
 export async function shopPage(env, url) {
-  const items = await liveItems(env), live = keysOk(env);
+  const items = await liveItems(env), live = await shopOpen(env);
   const cats = CATS.filter(c => items.some(i => i.cat === c));
   const card = i => `<article class="pc" data-cat="${h(i.cat)}"><div class="im">${i.image ? `<img src="${h(i.image)}" alt="${h(i.title)}" loading="lazy">` : CAT_ICON[i.cat] || '✦'}</div><div class="bd"><small>${h(i.cat)}</small><h3>${h(i.title)}</h3>${i.desc ? `<p>${h(i.desc)}</p>` : ''}
     <div class="pr"><span><b>${inr(i.price)}</b>${i.list > i.price ? `<s>${inr(i.list)}</s>` : ''}</span>${i.out ? '<button class="btn light" disabled>Out of stock</button>' : live ? `<button class="btn" data-add="${i.id}">Add <span>+</span></button>` : '<a class="btn light" href="tel:+919778458883">Call to book</a>'}</div></div></article>`;
@@ -270,7 +273,10 @@ export async function shopAdminRoute(request, env, me, p, m, b, q, H) {
   const { api, done, canManage } = H;
   const deny = () => api({ ok: false, error: 'Managers or admins only.' }, 403);
   let r;
-  if (p === '/shop/config' && m === 'GET') return api({ ok: true, keys: keysOk(env), mode: keysOk(env) ? (String(env.RAZORPAY_KEY_ID).startsWith('rzp_live_') ? 'live' : 'test') : null, webhook: !!env.RAZORPAY_WEBHOOK_SECRET, webhook_url: 'https://hastawellnessclinic.com/api/razorpay/webhook' });
+  if (p === '/shop/pause' && m === 'POST') { if (!canManage(me)) return deny(); const v = b.paused ? '1' : '0';
+    await env.DB.prepare("INSERT INTO cl_settings (key, value) VALUES ('shop_paused', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(v).run();
+    await H.audit(env, me, 'shop.pause', 'settings', null, v === '1' ? 'checkout paused' : 'checkout opened'); return api({ ok: true, paused: v === '1' }); }
+  if (p === '/shop/config' && m === 'GET') return api({ ok: true, paused: await paused(env), keys: keysOk(env), mode: keysOk(env) ? (String(env.RAZORPAY_KEY_ID).startsWith('rzp_live_') ? 'live' : 'test') : null, webhook: !!env.RAZORPAY_WEBHOOK_SECRET, webhook_url: 'https://hastawellnessclinic.com/api/razorpay/webhook' });
   if (p === '/shop/orders' && m === 'GET') return api({ ok: true, ...(await listOrders(env, q('status') || 'open')) });
   if ((r = p.match(/^\/shop\/orders\/(\d+)$/)) && m === 'GET') { const d = await orderDetail(env, +r[1]); return d ? api({ ok: true, ...d }) : api({ ok: false, error: 'Not found' }, 404); }
   if ((r = p.match(/^\/shop\/orders\/(\d+)\/status$/)) && m === 'POST') return done(await setStatus(env, me, +r[1], b, H));
