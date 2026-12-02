@@ -1452,7 +1452,9 @@ async function saveUser(env, id, b) {
   const unitIds = (Array.isArray(b.units) ? b.units : []).map(Number).filter(Boolean);
   if (role !== 'admin' && !unitIds.length) return bad('Choose at least one unit for this team member.');
   if (skills.includes('doctor') && !clean(b.reg_no, 40)) return bad('Enter the doctor\'s registration number.');
-  const cur = id ? await env.DB.prepare('SELECT username FROM ems_staff WHERE id=?').bind(id).first() : null;
+  const cur = id ? await env.DB.prepare('SELECT username, skills FROM ems_staff WHERE id=?').bind(id).first() : null;
+  // Keep clinic-only skills (nurse, dental assistant, cleaning…) that this screen doesn't show.
+  if (cur) { try { for (const k of JSON.parse(cur.skills || '[]')) if (!SKILLS[k] && !skills.includes(k)) skills.push(k); } catch {} }
   if (name.length < 2 || !/^[a-z0-9._-]{3,40}$/.test(username) || (username === 'hasta' && !(cur && cur.username === 'hasta'))) return bad('Enter a name and a username (letters and numbers, not "hasta").');
   if (cur && cur.username === 'hasta' && (username !== 'hasta' || b.role !== 'admin' || b.active === false)) return bad('The main clinic admin account keeps the username "hasta" and stays an active admin.');
   const pw = String(b.password || '');

@@ -1658,7 +1658,7 @@ function settingsPlaces(body, reload) {
   body.querySelectorAll('[data-dept]').forEach(x => x.onclick = () => deptModal(B.departments.find(d => d.id === +x.dataset.dept)));
   body.querySelectorAll('[data-room]').forEach(x => x.onclick = () => roomModal(B.rooms.find(r => r.id === +x.dataset.room)));
 }
-const SK = { doctor: 'Doctor', coach: 'Wellness coach', nurse: 'Nurse', dental_assistant: 'Dental assistant', front: 'Front desk', trainer: 'EMS trainer', medical_lead: 'Medical lead' };
+const SK = { doctor: 'Doctor', coach: 'Wellness coach', nurse: 'Nurse', dental_assistant: 'Dental assistant', front: 'Front desk', trainer: 'EMS trainer', medical_lead: 'Medical lead', cleaning: 'Cleaning / housekeeping' };
 function settingsTeam(body, reload) {
   const staff = B.team.filter(t => !t.external), ext = B.team.filter(t => t.external);
   body.innerHTML = `<div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:14px"><button class="btn ghost" data-addext>${icon('stethoscope', 18)}Add visiting consultant</button><button class="btn gold" data-add>${icon('user-plus', 18)}Add team member</button></div>
