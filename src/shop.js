@@ -1,0 +1,411 @@
+// Online shop for hastawellnessclinic.com — packages, services and products paid through Razorpay.
+//
+// Public:
+//   GET  /shop/                     catalogue + cart + checkout (Razorpay Checkout)
+//   GET  /shop/order/?no=&t=        order confirmation / status
+//   GET  /shop-img/<key>            product photo from R2 (key under shop/)
+//   POST /api/shop/order            create an order (server prices) + Razorpay order
+//   POST /api/shop/verify           verify the Checkout signature, mark paid
+//   POST /api/razorpay/webhook      payment.captured / order.paid / refund.processed (signature checked)
+// Clinic app (staff, mounted under /clinic/shop/...): orders, bill from order, refunds, what is sold online.
+//
+// Secrets (Cloudflare): RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET.
+// The Razorpay account may also serve another website: webhook events for orders this site didn't
+// create are acknowledged and ignored. Prices always come from the database, never from the browser.
+import { clean, nz, h, json, sameOrigin, normalisePhone, sha256, notify } from './util.js';
+import { chrome, htmlResponse } from './careers.js';
+
+const SITE = 'hastawellnessclinic.com';
+const r2 = n => Math.round((Number(n) || 0) * 100) / 100;
+const CATS = ['Health checks', 'Treatment packages', 'Treatments', 'Skin care', 'Hair care', 'Oral care', 'Nutrition & supplements', 'Other'];
+const MAX_TOTAL = 200000, MAX_LINES = 20, MAX_QTY = 10;
+const enc = new TextEncoder();
+const isPharmacy = i => /pharmacy/i.test(i.dept_name || '') || /^pharmacy/i.test(i.category || '');
+
+export function defaultCat(i) {
+  const c = `${i.category || ''} ${i.dept_name || ''}`.toLowerCase();
+  if (i.kind === 'product') {
+    if (/hair/.test(c)) return 'Hair care';
+    if (/oral|dental/.test(c)) return 'Oral care';
+    if (/nutrition|supplement|wellness/.test(c)) return 'Nutrition & supplements';
+    if (/skin/.test(c)) return 'Skin care';
+    return 'Other';
+  }
+  if (/diagnos|health check|blood/.test(c + ' ' + (i.name || '').toLowerCase())) return 'Health checks';
+  if (/package|combo/.test(c)) return 'Treatment packages';
+  return 'Treatments';
+}
+// Final price the customer pays (incl. GST).
+export const listIncl = i => r2(Math.round(i.price * (1 + (i.kind === 'passthrough' ? 0 : i.gst_rate) / 100)));
+export const priceOf = i => (i.web_price > 0 ? r2(i.web_price) : listIncl(i));
+const ONHAND = '(SELECT COALESCE(SUM(qty),0) FROM cl_stock_moves m WHERE m.item_id=i.id)';
+const ITEM_SQL = `SELECT i.id, i.code, i.name, i.kind, i.price, i.gst_rate, i.category, i.track_stock, i.web_sell, i.web_price, i.web_title, i.web_desc, i.web_cat, i.web_image, i.web_order, i.active, i.sellable,
+  d.name dept_name, ${ONHAND} on_hand FROM cl_items i LEFT JOIN cl_departments d ON d.id=i.dept_id`;
+
+async function liveItems(env) {
+  const { results } = await env.DB.prepare(`${ITEM_SQL} WHERE i.web_sell=1 AND i.active=1 AND i.sellable=1 ORDER BY i.web_order, i.name`).all();
+  return (results || []).filter(i => !isPharmacy(i) && i.price > 0).map(publicItem);
+}
+function publicItem(i) {
+  const out = i.kind === 'product' && i.track_stock && i.on_hand <= 0;
+  return { id: i.id, title: i.web_title || i.name, desc: i.web_desc || '', cat: CATS.includes(i.web_cat) ? i.web_cat : defaultCat(i), kind: i.kind === 'product' ? 'product' : 'service',
+    price: priceOf(i), list: listIncl(i), image: i.web_image ? `/shop-img/${i.web_image}` : null, out, max: i.kind === 'product' && i.track_stock ? Math.max(0, Math.min(MAX_QTY, Math.floor(i.on_hand))) : MAX_QTY };
+}
+
+/* ---------------- Razorpay ---------------- */
+const keysOk = env => !!(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET);
+async function rzp(env, method, path, body) {
+  const res = await fetch(`https://api.razorpay.com/v1${path}`, { method, headers: { authorization: 'Basic ' + btoa(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`), 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  let data = null; try { data = await res.json(); } catch {}
+  if (!res.ok) { const e = new Error((data && data.error && data.error.description) || `Razorpay error ${res.status}`); e.status = res.status; throw e; }
+  return data;
+}
+async function hmacHex(secret, msg) {
+  const k = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return [...new Uint8Array(await crypto.subtle.sign('HMAC', k, enc.encode(msg)))].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function sameStr(a, b) { a = String(a || ''); b = String(b || ''); let d = a.length ^ b.length; for (let i = 0; i < Math.min(a.length, b.length); i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; }
+const randHex = n => [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, '0')).join('');
+
+/* ---------------- Public API ---------------- */
+export async function handleShopApi(request, env, url, ctx, path) {
+  if (request.method !== 'POST') return json({ ok: false, error: 'Method not allowed' }, 405);
+  if (path === '/api/razorpay/webhook') return webhook(request, env, url, ctx);
+  if (!sameOrigin(request)) return json({ ok: false, error: 'Forbidden' }, 403);
+  let b; try { b = await request.json(); } catch { return json({ ok: false, error: 'Invalid request' }, 400); }
+  if (path === '/api/shop/order') return createOrder(request, env, url, b);
+  if (path === '/api/shop/verify') return verify(env, url, ctx, b);
+  return json({ ok: false, error: 'Not found' }, 404);
+}
+
+async function createOrder(request, env, url, b) {
+  if (!keysOk(env)) return json({ ok: false, error: 'Online payment is not switched on yet. Please call or WhatsApp the clinic to book.' }, 503);
+  if (b.company) return json({ ok: false, error: 'Invalid request' }, 400);
+  if (b.consent !== true) return json({ ok: false, error: 'Please accept the terms and refund policy.' }, 400);
+  const name = clean(b.name, 80), phone = normalisePhone(b.phone), email = clean(b.email, 120);
+  if (name.length < 2) return json({ ok: false, error: 'Please enter your name.' }, 400);
+  if (!phone || phone.replace(/\D/g, '').length < 10) return json({ ok: false, error: 'Please enter a valid mobile number.' }, 400);
+  if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ ok: false, error: 'That email address does not look right.' }, 400);
+  const lines = (Array.isArray(b.items) ? b.items : []).slice(0, MAX_LINES).map(x => ({ id: parseInt(x.id, 10), qty: Math.max(1, Math.min(MAX_QTY, parseInt(x.qty, 10) || 1)) })).filter(x => x.id > 0);
+  if (!lines.length) return json({ ok: false, error: 'Your cart is empty.' }, 400);
+  const ids = [...new Set(lines.map(l => l.id))];
+  const { results } = await env.DB.prepare(`${ITEM_SQL} WHERE i.id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all();
+  const byId = new Map((results || []).map(i => [i.id, i]));
+  const rows = []; let total = 0, hasService = false, hasProduct = false;
+  for (const l of lines) {
+    const i = byId.get(l.id);
+    if (!i || !i.web_sell || !i.active || !i.sellable || isPharmacy(i) || !(i.price > 0)) return json({ ok: false, error: 'One item in your cart is no longer available. Please refresh the page.' }, 400);
+    const pi = publicItem(i);
+    if (pi.out) return json({ ok: false, error: `${pi.title} is out of stock.` }, 400);
+    if (l.qty > pi.max) return json({ ok: false, error: `Only ${pi.max} of ${pi.title} available.` }, 400);
+    const line = r2(pi.price * l.qty); total = r2(total + line);
+    rows.push({ item_id: i.id, name: pi.title, kind: pi.kind, qty: l.qty, unit_price: pi.price, gst_rate: i.kind === 'passthrough' ? 0 : i.gst_rate, line_total: line });
+    if (pi.kind === 'product') hasProduct = true; else hasService = true;
+  }
+  if (!(total >= 1) || total > MAX_TOTAL) return json({ ok: false, error: 'Please call the clinic for orders of this size.' }, 400);
+  const fulfilment = hasService ? 'visit' : 'collect';
+  const pref = /^\d{4}-\d{2}-\d{2}$/.test(b.pref_date || '') ? b.pref_date : null;
+  const notes = clean(b.notes, 300);
+  const ip = request.headers.get('cf-connecting-ip') || '';
+  const ipHash = ip ? (await sha256(`shop:${new Date().toISOString().slice(0, 10)}:${ip}`)).slice(0, 24) : null;
+  if (ipHash) {
+    const n = await env.DB.prepare("SELECT COUNT(*) n FROM web_orders WHERE ip_hash=? AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 hour')").bind(ipHash).first();
+    if (n && n.n >= 10) return json({ ok: false, error: 'Too many attempts. Please call the clinic.' }, 429);
+  }
+  const token = randHex(16);
+  const id = (await env.DB.prepare('INSERT INTO web_orders (name, phone, email, fulfilment, pref_date, notes, total, token, ip_hash) VALUES (?,?,?,?,?,?,?,?,?)')
+    .bind(name, phone, nz(email), fulfilment, pref, nz(notes), total, token, ipHash).run()).meta.last_row_id;
+  const d = new Date(Date.now() + 330 * 60000).toISOString();
+  const orderNo = `HWO-${d.slice(2, 4)}${d.slice(5, 7)}${d.slice(8, 10)}-${String(id).padStart(4, '0')}`;
+  await env.DB.batch([env.DB.prepare('UPDATE web_orders SET order_no=? WHERE id=?').bind(orderNo, id),
+    ...rows.map(r => env.DB.prepare('INSERT INTO web_order_items (order_id, item_id, name, kind, qty, unit_price, gst_rate, line_total) VALUES (?,?,?,?,?,?,?,?)').bind(id, r.item_id, r.name, r.kind, r.qty, r.unit_price, r.gst_rate, r.line_total))]);
+  let ro;
+  try {
+    ro = await rzp(env, 'POST', '/orders', { amount: Math.round(total * 100), currency: 'INR', receipt: orderNo, notes: { site: SITE, order_no: orderNo } });
+  } catch (e) {
+    console.error('Razorpay order failed', e.message);
+    await env.DB.prepare("UPDATE web_orders SET status='failed', staff_note=? WHERE id=?").bind(`Could not start payment: ${e.message}`.slice(0, 200), id).run();
+    return json({ ok: false, error: 'We could not start the payment. Please try again in a minute, or call the clinic.' }, 502);
+  }
+  await env.DB.prepare('UPDATE web_orders SET rp_order_id=? WHERE id=?').bind(ro.id, id).run();
+  return json({ ok: true, key: env.RAZORPAY_KEY_ID, rp_order_id: ro.id, amount: Math.round(total * 100), order_no: orderNo, token, fulfilment,
+    prefill: { name, contact: phone, email: email || undefined } });
+}
+
+async function verify(env, url, ctx, b) {
+  const o = await env.DB.prepare('SELECT * FROM web_orders WHERE order_no=?').bind(clean(b.order_no, 30)).first();
+  if (!o || !sameStr(o.token, b.token)) return json({ ok: false, error: 'Order not found.' }, 404);
+  if (!o.rp_order_id || o.rp_order_id !== b.razorpay_order_id) return json({ ok: false, error: 'Payment does not match this order.' }, 400);
+  const sig = await hmacHex(env.RAZORPAY_KEY_SECRET || '', `${b.razorpay_order_id}|${b.razorpay_payment_id}`);
+  if (!sameStr(sig, b.razorpay_signature)) return json({ ok: false, error: 'We could not confirm the payment. If money was taken, it will be refunded automatically, or call the clinic.' }, 400);
+  const paid = await markPaid(env, url, ctx, o, String(b.razorpay_payment_id).slice(0, 40));
+  return json({ ok: true, order_no: o.order_no, status: paid.status });
+}
+
+// Confirm with Razorpay (amount, status), capture if only authorised, then mark the order paid once.
+async function markPaid(env, url, ctx, o, paymentId, payEntity) {
+  let p = payEntity;
+  try { if (!p) p = await rzp(env, 'GET', `/payments/${encodeURIComponent(paymentId)}`); } catch (e) { console.error('payment fetch', e.message); }
+  const amount = Math.round(o.total * 100);
+  if (p) {
+    if (p.order_id && p.order_id !== o.rp_order_id) return { status: o.status };
+    if (p.amount !== amount) { await env.DB.prepare('UPDATE web_orders SET staff_note=? WHERE id=?').bind(`Amount mismatch: paid ${p.amount / 100}`, o.id).run(); return { status: o.status }; }
+    if (p.status === 'authorized') { try { p = await rzp(env, 'POST', `/payments/${paymentId}/capture`, { amount, currency: 'INR' }); } catch (e) { console.error('capture', e.message); } }
+    if (!['captured', 'authorized'].includes(p.status)) return { status: o.status };
+  }
+  const r = await env.DB.prepare("UPDATE web_orders SET status='paid', rp_payment_id=?, method=?, staff_note=NULL, paid_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=? AND status IN ('pending','failed')")
+    .bind(paymentId, p ? clean(p.method, 20) : null, o.id).run();
+  if (r.meta.changes) {
+    const { results: items } = await env.DB.prepare('SELECT name, qty FROM web_order_items WHERE order_id=?').bind(o.id).all();
+    const alert = notify(env, `New online order ${o.order_no} — ₹${o.total} paid`, [['Order', o.order_no], ['Customer', o.name], ['Mobile', o.phone], ['Items', (items || []).map(i => `${i.qty} × ${i.name}`).join(', ')], ['Paid', `₹${o.total} (${p ? p.method : 'online'})`], ['Preferred date', o.pref_date], ['Notes', o.notes]],
+      '/clinicapp/#/shop', url.origin);
+    ctx && ctx.waitUntil ? ctx.waitUntil(alert) : await alert;
+  }
+  return { status: 'paid' };
+}
+
+async function webhook(request, env, url, ctx) {
+  const raw = await request.text();
+  if (!env.RAZORPAY_WEBHOOK_SECRET) return json({ ok: false, error: 'Not configured' }, 503);
+  const sig = await hmacHex(env.RAZORPAY_WEBHOOK_SECRET, raw);
+  if (!sameStr(sig, request.headers.get('x-razorpay-signature'))) return json({ ok: false, error: 'Bad signature' }, 401);
+  let ev; try { ev = JSON.parse(raw); } catch { return json({ ok: false }, 400); }
+  const pay = ev.payload && ev.payload.payment && ev.payload.payment.entity;
+  const ref = ev.payload && ev.payload.refund && ev.payload.refund.entity;
+  const orderId = (pay && pay.order_id) || (ev.payload && ev.payload.order && ev.payload.order.entity && ev.payload.order.entity.id);
+  if (['payment.captured', 'order.paid', 'payment.authorized'].includes(ev.event) && orderId) {
+    const o = await env.DB.prepare('SELECT * FROM web_orders WHERE rp_order_id=?').bind(orderId).first();
+    if (!o) return json({ ok: true, ignored: true });           // another website on the same Razorpay account
+    if (pay) await markPaid(env, url, ctx, o, pay.id, pay);
+  } else if (ev.event === 'payment.failed' && orderId) {
+    const o = await env.DB.prepare('SELECT id FROM web_orders WHERE rp_order_id=?').bind(orderId).first();
+    if (!o) return json({ ok: true, ignored: true });
+    await env.DB.prepare("UPDATE web_orders SET staff_note=? WHERE id=? AND status='pending'").bind(`Payment attempt failed: ${clean(pay && pay.error_description, 120)}`, o.id).run();
+  } else if (ev.event === 'refund.processed' && ref) {
+    await env.DB.prepare("UPDATE web_orders SET refund_id=?, refunded_at=COALESCE(refunded_at, strftime('%Y-%m-%dT%H:%M:%SZ','now')), refund_amount=?, status=CASE WHEN ? >= total THEN 'refunded' ELSE status END WHERE rp_payment_id=?")
+      .bind(ref.id, ref.amount / 100, ref.amount / 100, ref.payment_id).run();
+  }
+  return json({ ok: true });
+}
+
+/* ---------------- Photos ---------------- */
+export async function shopImage(env, key) {
+  if (!/^shop\/[a-z0-9\-]+\.(jpg|png|webp)$/.test(key) || !env.CVS) return new Response('Not found', { status: 404 });
+  const obj = await env.CVS.get(key);
+  if (!obj) return new Response('Not found', { status: 404 });
+  const type = key.endsWith('.png') ? 'image/png' : key.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
+  return new Response(obj.body, { headers: { 'content-type': type, 'cache-control': 'public, max-age=31536000, immutable', 'x-content-type-options': 'nosniff' } });
+}
+
+/* ---------------- Public pages ---------------- */
+const inr = n => '₹' + Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+const CAT_ICON = { 'Health checks': '🩺', 'Treatment packages': '✦', Treatments: '✦', 'Skin care': '✿', 'Hair care': '❋', 'Oral care': '◡', 'Nutrition & supplements': '❀', Other: '✦' };
+const SHOP_CSS = `.shopbar{display:flex;flex-wrap:wrap;gap:8px;margin:22px 0 8px}.shopbar button{border:1px solid var(--line);background:#fff;border-radius:30px;padding:8px 16px;font:inherit;font-size:14px;color:var(--green);cursor:pointer}.shopbar button.on{background:var(--green);color:#fff;border-color:var(--green)}
+.pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:18px;margin-top:18px}.pc{border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column;background:#fff}
+.pc .im{aspect-ratio:4/3;background:linear-gradient(160deg,#eef4f3,#f8f3ea);display:grid;place-items:center;font-size:44px;color:var(--gold)}.pc .im img{width:100%;height:100%;object-fit:cover}
+.pc .bd{padding:16px 18px 18px;display:flex;flex-direction:column;gap:8px;flex:1}.pc small{font-size:11px;letter-spacing:.14em;color:var(--gold);font-weight:700;text-transform:uppercase}.pc h3{font-size:19px;margin:0;line-height:1.25}.pc p{margin:0;font-size:14px;color:var(--muted)}
+.pc .pr{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:8px}.pc .pr b{font-size:20px;color:var(--green)}.pc .pr s{font-size:13px;color:var(--muted);margin-left:6px}.pc .btn{padding:10px 16px;font-size:13px}.pc .btn[disabled]{opacity:.5;cursor:not-allowed}
+.cartbtn{position:fixed;right:22px;bottom:86px;z-index:40;background:var(--green);color:#fff;border:0;border-radius:40px;padding:14px 20px;font:600 15px 'DM Sans';box-shadow:0 10px 30px rgba(0,0,0,.2);cursor:pointer}.cartbtn b{background:var(--gold);color:var(--green);border-radius:20px;padding:2px 9px;margin-left:8px}
+.drawer{position:fixed;inset:0;z-index:60;display:none}.drawer.on{display:block}.drawer .sc{position:absolute;inset:0;background:rgba(20,40,42,.45)}.drawer .pn{position:absolute;right:0;top:0;bottom:0;width:min(460px,100%);background:#fff;overflow:auto;padding:26px 24px 40px;box-shadow:-10px 0 40px rgba(0,0,0,.2)}
+.ci{display:grid;grid-template-columns:1fr auto;gap:6px 12px;padding:12px 0;border-bottom:1px solid var(--line)}.ci .q{display:flex;align-items:center;gap:6px}.ci .q button{width:30px;height:30px;border:1px solid var(--line);background:#fff;border-radius:8px;cursor:pointer;font-size:16px}
+.tot{display:flex;justify-content:space-between;font-size:20px;font-weight:700;color:var(--green);margin:16px 0}.drawer form.lead{padding:0;border:0;box-shadow:none}.drawer label{display:block;margin:10px 0 0}
+.paynote{font-size:12px;color:var(--muted);margin-top:10px}.pill{display:inline-block;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:700}`;
+
+export async function shopPage(env, url) {
+  const items = await liveItems(env), live = keysOk(env);
+  const cats = CATS.filter(c => items.some(i => i.cat === c));
+  const card = i => `<article class="pc" data-cat="${h(i.cat)}"><div class="im">${i.image ? `<img src="${h(i.image)}" alt="${h(i.title)}" loading="lazy">` : CAT_ICON[i.cat] || '✦'}</div><div class="bd"><small>${h(i.cat)}</small><h3>${h(i.title)}</h3>${i.desc ? `<p>${h(i.desc)}</p>` : ''}
+    <div class="pr"><span><b>${inr(i.price)}</b>${i.list > i.price ? `<s>${inr(i.list)}</s>` : ''}</span>${i.out ? '<button class="btn light" disabled>Out of stock</button>' : live ? `<button class="btn" data-add="${i.id}">Add <span>+</span></button>` : '<a class="btn light" href="tel:+919778458883">Call to book</a>'}</div></div></article>`;
+  const body = `<div class="wrap"><p class="crumbs"><a href="/">Home</a> / Shop</p>
+<div class="eyebrow">HASTA WELLNESS · SHOP &amp; BOOK ONLINE</div><h1>Pay online for packages, treatments <em>and products.</em></h1>
+<p style="max-width:720px;color:var(--muted)">Choose what you need, pay securely by UPI, card or net banking, and our team will call you to confirm your visit or tell you when your products are ready to collect at the clinic in Kazhakkoottam. Prices include GST.</p>
+${items.length && !live ? '<div class="okmsg" style="margin-top:20px">Online payment opens very soon. Until then, call or WhatsApp <a href="tel:+919778458883">+91 97784 58883</a> to book or reserve any item below.</div>' : ''}${items.length ? `<div class="shopbar"><button class="on" data-f="">All</button>${cats.map(c => `<button data-f="${h(c)}">${h(c)}</button>`).join('')}</div><div class="pgrid">${items.map(card).join('')}</div>`
+    : '<div class="okmsg" style="margin-top:24px">Online orders open soon. Meanwhile, call or WhatsApp <a href="tel:+919778458883">+91 97784 58883</a> to book.</div>'}
+<p class="disclaimer" style="margin-top:28px">Treatments and packages are subject to a consultation; if our doctor finds a treatment isn't suitable for you, we refund it in full. Products are collected from the clinic. See our <a href="/terms/">terms</a>, <a href="/refund-policy/">cancellation &amp; refund policy</a> and <a href="/delivery-policy/">delivery policy</a>.</p></div>
+<button class="cartbtn" data-cart hidden>Cart <b data-n>0</b></button>
+<div class="drawer" data-dr><div class="sc" data-close></div><div class="pn" role="dialog" aria-label="Your cart">
+<div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0;font-size:26px">Your cart</h2><button class="btn light" data-close style="padding:8px 14px">Close</button></div>
+<div data-lines></div><div class="tot"><span>Total</span><span data-total>₹0</span></div>
+<form class="lead" data-co novalidate>
+<label>Your name<input type="text" name="name" autocomplete="name" required maxlength="80"></label>
+<label>Mobile number<input type="tel" name="phone" autocomplete="tel" inputmode="tel" required placeholder="e.g. 98765 43210"></label>
+<label>Email (for the receipt, optional)<input type="email" name="email" autocomplete="email" maxlength="120"></label>
+<label data-visit hidden>Preferred date for your visit<input type="date" name="pref_date" min="${new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10)}"></label>
+<label>Anything we should know? (optional)<input type="text" name="notes" maxlength="300" placeholder="e.g. best time to call"></label>
+<label class="hp" aria-hidden="true">Company<input type="text" name="company" tabindex="-1" autocomplete="off"></label>
+<label class="consent"><input type="checkbox" name="consent" required><span>I agree to the <a href="/terms/" target="_blank">terms</a> and <a href="/refund-policy/" target="_blank">refund policy</a>, and that Hasta Wellness may contact me about this order. <a href="/privacy/" target="_blank">Privacy notice</a></span></label>
+<div class="errmsg" data-err hidden></div>
+<button class="btn" type="submit" style="width:100%;justify-content:center;margin-top:14px">Pay securely <span data-pay></span></button>
+<p class="paynote">Payments are processed by Razorpay. UPI, cards, net banking and wallets accepted. Please don't share medical details here.</p></form></div></div>
+<script type="application/json" id="shopdata">${JSON.stringify(items.map(i => ({ id: i.id, t: i.title, p: i.price, k: i.kind, m: i.max, o: i.out }))).replace(/</g, '\\u003c')}</script><script src="/assets/shop.js?v=1" defer></script>`;
+  const ld = [{ '@context': 'https://schema.org', '@type': 'ItemList', name: 'Hasta Wellness online shop', itemListElement: items.slice(0, 50).map((i, n) => ({ '@type': 'ListItem', position: n + 1, item: { '@type': i.kind === 'product' ? 'Product' : 'Service', name: i.title, ...(i.kind === 'product' ? { offers: { '@type': 'Offer', price: String(i.price), priceCurrency: 'INR', availability: i.out ? 'https://schema.org/OutOfStock' : 'https://schema.org/InStock' } } : { offers: { '@type': 'Offer', price: String(i.price), priceCurrency: 'INR' } }) } })) }];
+  return htmlResponse(url, chrome(url.origin, 'Shop & book online | Hasta Wellness, Kazhakkoottam', 'Pay online for health checks, treatment packages and skin, hair and oral care products at Hasta Wellness, Kazhakkoottam. UPI, cards and net banking via Razorpay.', '/shop/', body, ld,
+    { css: SHOP_CSS, fine: 'Payments by Razorpay', bar: '<a class="primary" href="#" data-cartbar>View cart ↗</a>' }));
+}
+
+export async function orderPage(env, url) {
+  const o = await env.DB.prepare('SELECT * FROM web_orders WHERE order_no=?').bind(clean(url.searchParams.get('no'), 30)).first();
+  if (!o || !sameStr(o.token, url.searchParams.get('t'))) return htmlResponse(url, chrome(url.origin, 'Order | Hasta Wellness', '', '/shop/order/', '<div class="wrap"><h1>Order not found.</h1><p><a href="/shop/">Back to the shop</a></p></div>', [], { fine: 'Payments by Razorpay' }), 404);
+  const { results: items } = await env.DB.prepare('SELECT name, qty, unit_price, line_total, kind FROM web_order_items WHERE order_id=?').bind(o.id).all();
+  const paid = ['paid', 'ready', 'done'].includes(o.status);
+  const msg = paid ? (o.fulfilment === 'visit' ? 'Thank you — your payment is confirmed. Our team will call you within working hours to fix your appointment.' : 'Thank you — your payment is confirmed. We will message you when your order is ready to collect at the clinic.')
+    : o.status === 'refunded' ? 'This order has been refunded.' : o.status === 'cancelled' ? 'This order was cancelled.' : 'We are waiting for the payment confirmation. If money has left your account, refresh this page in a minute — or call the clinic.';
+  const body = `<div class="wrap" style="max-width:760px"><p class="crumbs"><a href="/">Home</a> / <a href="/shop/">Shop</a> / Order</p>
+<div class="eyebrow">ORDER ${h(o.order_no)}</div><h1>${paid ? 'Payment received.' : o.status === 'refunded' ? 'Refunded.' : 'Payment pending.'}</h1>
+<div class="okmsg">${h(msg)}</div>
+<table style="width:100%;border-collapse:collapse;font-size:15px">${(items || []).map(i => `<tr><td style="padding:10px 0;border-bottom:1px solid var(--line)">${i.qty} × ${h(i.name)}</td><td style="text-align:right;border-bottom:1px solid var(--line)">${inr(i.line_total)}</td></tr>`).join('')}
+<tr><td style="padding:12px 0;font-weight:700">Total ${paid ? 'paid' : ''}</td><td style="text-align:right;font-weight:700">${inr(o.total)}</td></tr></table>
+<p style="color:var(--muted);font-size:14px;margin-top:18px">Name: ${h(o.name)} · ${o.fulfilment === 'visit' ? `Visit${o.pref_date ? ' · preferred ' + h(o.pref_date) : ''}` : 'Collect at the clinic'}<br>Questions? Call or WhatsApp <a href="tel:+919778458883">+91 97784 58883</a> and quote ${h(o.order_no)}.</p>
+<p><a class="btn" href="/shop/">Back to the shop <span>↗</span></a></p></div>
+${paid ? `<script>try{localStorage.removeItem('hw_cart')}catch(e){};if(window.gtag)gtag('event','purchase',{transaction_id:${JSON.stringify(o.order_no)},value:${o.total},currency:'INR'})</script>` : `<script>setTimeout(function(){location.reload()},15000)</script>`}`;
+  const res = htmlResponse(url, chrome(url.origin, `Order ${o.order_no} | Hasta Wellness`, 'Your Hasta Wellness order.', '/shop/order/', body, [], { fine: 'Payments by Razorpay' }));
+  res.headers.set('x-robots-tag', 'noindex, nofollow');
+  return res;
+}
+
+/* ---------------- Clinic app (staff) ---------------- */
+// helpers: { canManage, audit, createInvoiceWithLines, finalise, recordPayment, savePatient, api, done }
+export async function shopAdminRoute(request, env, me, p, m, b, q, H) {
+  if (!p.startsWith('/shop')) return null;
+  const { api, done, canManage } = H;
+  const deny = () => api({ ok: false, error: 'Managers or admins only.' }, 403);
+  let r;
+  if (p === '/shop/config' && m === 'GET') return api({ ok: true, keys: keysOk(env), mode: keysOk(env) ? (String(env.RAZORPAY_KEY_ID).startsWith('rzp_live_') ? 'live' : 'test') : null, webhook: !!env.RAZORPAY_WEBHOOK_SECRET, webhook_url: 'https://hastawellnessclinic.com/api/razorpay/webhook' });
+  if (p === '/shop/orders' && m === 'GET') return api({ ok: true, ...(await listOrders(env, q('status') || 'open')) });
+  if ((r = p.match(/^\/shop\/orders\/(\d+)$/)) && m === 'GET') { const d = await orderDetail(env, +r[1]); return d ? api({ ok: true, ...d }) : api({ ok: false, error: 'Not found' }, 404); }
+  if ((r = p.match(/^\/shop\/orders\/(\d+)\/status$/)) && m === 'POST') return done(await setStatus(env, me, +r[1], b, H));
+  if ((r = p.match(/^\/shop\/orders\/(\d+)\/bill$/)) && m === 'POST') return done(await billOrder(env, me, +r[1], b, H));
+  if ((r = p.match(/^\/shop\/orders\/(\d+)\/refund$/)) && m === 'POST') { if (!canManage(me)) return deny(); return done(await refundOrder(env, me, +r[1], b, H)); }
+  if (p === '/shop/items' && m === 'GET') return api({ ok: true, items: await adminItems(env), cats: CATS });
+  if ((r = p.match(/^\/shop\/items\/(\d+)$/)) && m === 'PUT') { if (!canManage(me)) return deny(); return done(await saveWebItem(env, me, +r[1], b, H)); }
+  if ((r = p.match(/^\/shop\/items\/(\d+)\/image$/)) && m === 'POST') { if (!canManage(me)) return deny(); return done(await saveImage(env, me, +r[1], b, H)); }
+  return null;
+}
+
+async function listOrders(env, status) {
+  const where = status === 'all' ? "status != 'pending' OR created_at > strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days')" : status === 'open' ? "status IN ('paid','ready')" : 'status=?';
+  const { results } = await env.DB.prepare(`SELECT o.*, (SELECT GROUP_CONCAT(qty || ' × ' || name, ', ') FROM web_order_items WHERE order_id=o.id) items,
+    (SELECT invoice_no FROM cl_invoices WHERE id=o.invoice_id) invoice_no FROM web_orders o WHERE ${where} ORDER BY o.id DESC LIMIT 200`).bind(...(['all', 'open'].includes(status) ? [] : [status])).all();
+  const c = await env.DB.prepare("SELECT SUM(status='paid') paid, SUM(status='ready') ready FROM web_orders").first();
+  return { orders: (results || []).map(o => ({ ...o, token: undefined, ip_hash: undefined })), counts: { paid: (c && c.paid) || 0, ready: (c && c.ready) || 0 } };
+}
+async function orderDetail(env, id) {
+  const o = await env.DB.prepare('SELECT o.*, (SELECT invoice_no FROM cl_invoices WHERE id=o.invoice_id) invoice_no FROM web_orders o WHERE id=?').bind(id).first();
+  if (!o) return null;
+  const { results: items } = await env.DB.prepare('SELECT * FROM web_order_items WHERE order_id=?').bind(id).all();
+  const { results: patients } = await env.DB.prepare("SELECT id, patient_no, name FROM cl_patients WHERE phone=? AND status='active'").bind(o.phone.replace(/\D/g, '').slice(-10)).all();
+  delete o.token; delete o.ip_hash;
+  return { order: o, items: items || [], patients: patients || [] };
+}
+async function setStatus(env, me, id, b, H) {
+  const o = await env.DB.prepare('SELECT * FROM web_orders WHERE id=?').bind(id).first();
+  if (!o) return [404, 'Not found.'];
+  const to = b.status;
+  const allowed = { paid: ['ready', 'done', 'cancelled'], ready: ['done', 'paid', 'cancelled'], done: ['ready'], pending: ['cancelled'], failed: ['cancelled'] };
+  if (!(allowed[o.status] || []).includes(to)) return [400, 'That change is not allowed for this order.'];
+  if (to === 'cancelled' && o.rp_payment_id && o.status !== 'pending' && o.status !== 'failed') return [400, 'This order was paid. Refund it instead of cancelling.'];
+  await env.DB.prepare("UPDATE web_orders SET status=?, handled_by=?, handled_at=strftime('%Y-%m-%dT%H:%M:%SZ','now'), staff_note=COALESCE(?, staff_note) WHERE id=?").bind(to, me.name, nz(clean(b.note, 200)), id).run();
+  await H.audit(env, me, 'shop.status', 'web_order', id, `${o.order_no} → ${to}`);
+  return [200, null, { status: to }];
+}
+// Make the clinic bill for a paid order: patient (found by mobile or created), invoice at the online price, Razorpay payment recorded.
+async function billOrder(env, me, id, b, H) {
+  const o = await env.DB.prepare('SELECT * FROM web_orders WHERE id=?').bind(id).first();
+  if (!o) return [404, 'Not found.'];
+  if (!['paid', 'ready', 'done'].includes(o.status) || !o.rp_payment_id) return [400, 'Only paid orders can be billed.'];
+  if (o.invoice_id) return [200, null, { invoice_id: o.invoice_id, existing: true }];
+  const phone = o.phone.replace(/\D/g, '').slice(-10);
+  let pid = parseInt(b.patient_id, 10) || null;
+  if (pid) { if (!(await env.DB.prepare("SELECT 1 FROM cl_patients WHERE id=? AND status='active' AND (phone=? OR alt_phone=?)").bind(pid, phone, phone).first())) return [400, 'That patient does not have this mobile number.']; }
+  else {
+    const { results: same } = await env.DB.prepare("SELECT id FROM cl_patients WHERE phone=? AND status='active'").bind(phone).all();
+    if (same && same.length > 1) return [409, 'More than one patient uses this number. Choose the patient.'];
+    if (same && same.length === 1) pid = same[0].id;
+    else {
+      const [s, e, x] = await H.savePatient(env, me, null, { name: o.name, phone, email: o.email, source: 'website shop', notes: `Online order ${o.order_no}` });
+      if (s !== 200) return [s, e];
+      pid = x.id;
+    }
+  }
+  const { results: items } = await env.DB.prepare('SELECT w.*, i.price list_price FROM web_order_items w JOIN cl_items i ON i.id=w.item_id WHERE w.order_id=?').bind(id).all();
+  const lines = (items || []).map(w => {
+    // Discount so the line total (net + CGST + SGST, each rounded) equals exactly what was paid for it.
+    const rate = w.gst_rate || 0, gross = r2(w.list_price * w.qty), target = r2(w.line_total);
+    const tot = d => { const net = r2(gross - d); return r2(net + 2 * r2(net * rate / 200)); };
+    let disc = r2(Math.max(0, gross - target / (1 + rate / 100)));
+    for (let k = 0; k < 6 && tot(disc) !== target; k++) disc = r2(Math.max(0, disc + (tot(disc) > target ? 0.01 : -0.01)));
+    return { item_id: w.item_id, qty: w.qty, discount: disc, discount_reason: disc > 0 ? `Online price (order ${o.order_no})` : null };
+  });
+  const cr = await H.createInvoiceWithLines(env, me, pid, lines, null, { id: me.id, name: `${me.name} (online price)` });
+  if (cr[0] !== 200) return cr;
+  const invId = cr[2].id;
+  await env.DB.prepare('UPDATE cl_invoices SET notes=? WHERE id=?').bind(`Online order ${o.order_no} · Razorpay ${o.rp_payment_id}`, invId).run();
+  // GST rounding can leave the bill a paisa or two away from what Razorpay collected: add a round-off line so they match.
+  const tv = await env.DB.prepare('SELECT total FROM cl_invoices WHERE id=?').bind(invId).first();
+  const diff = r2(o.total - tv.total);
+  if (diff !== 0 && Math.abs(diff) <= 0.1) await env.DB.batch([
+    env.DB.prepare("INSERT INTO cl_invoice_lines (invoice_id, kind, name, qty, unit_price, discount, gst_rate, taxable, exempt, cgst, sgst, total) VALUES (?, 'adjustment', 'Round-off', 1, ?, 0, 0, 0, ?, 0, 0, ?)").bind(invId, diff, diff, diff),
+    env.DB.prepare('UPDATE cl_invoices SET exempt=ROUND(exempt + ?, 2), total=ROUND(total + ?, 2) WHERE id=?').bind(diff, diff, invId)]);
+  const fr = await H.finalise(env, me, invId);
+  if (fr[0] !== 200) return [fr[0], `Bill created as a draft but not finalised: ${fr[1]}`, { invoice_id: invId }];
+  const paidOn = o.paid_at ? new Date(new Date(o.paid_at).getTime() + 330 * 60000).toISOString().slice(0, 10) : undefined;
+  const pr = await H.recordPayment(env, me, { patient_id: pid, invoice_id: invId, amount: o.total, mode: 'online', reference: o.rp_payment_id, paid_on: paidOn, notes: `Razorpay · order ${o.order_no}` });
+  if (pr[0] !== 200) return [pr[0], `Bill finalised, but the payment could not be recorded: ${pr[1]}`, { invoice_id: invId }];
+  await env.DB.prepare('UPDATE web_orders SET patient_id=?, invoice_id=?, handled_by=?, handled_at=strftime(\'%Y-%m-%dT%H:%M:%SZ\',\'now\') WHERE id=?').bind(pid, invId, me.name, id).run();
+  await H.audit(env, me, 'shop.bill', 'web_order', id, `${o.order_no} → invoice ${invId}`);
+  return [200, null, { invoice_id: invId, patient_id: pid }];
+}
+async function refundOrder(env, me, id, b, H) {
+  const o = await env.DB.prepare('SELECT * FROM web_orders WHERE id=?').bind(id).first();
+  if (!o || !o.rp_payment_id || !['paid', 'ready', 'done'].includes(o.status)) return [400, 'Only paid orders can be refunded.'];
+  if (o.invoice_id) {
+    const inv = await env.DB.prepare('SELECT status, invoice_no FROM cl_invoices WHERE id=?').bind(o.invoice_id).first();
+    if (inv && inv.status !== 'cancelled') return [400, `Cancel bill ${inv.invoice_no || ''} first (Billing → the bill → Cancel), then refund here.`];
+  }
+  const amount = b.amount ? r2(b.amount) : o.total;
+  if (!(amount > 0 && amount <= o.total)) return [400, `Enter an amount up to ₹${o.total}.`];
+  const reason = clean(b.reason, 120);
+  if (reason.length < 3) return [400, 'Give a reason for the refund.'];
+  let rf;
+  try { rf = await rzp(env, 'POST', `/payments/${o.rp_payment_id}/refund`, { amount: Math.round(amount * 100), notes: { order_no: o.order_no, reason, by: me.name } }); }
+  catch (e) { return [400, `Razorpay refused the refund: ${e.message}`]; }
+  await env.DB.prepare("UPDATE web_orders SET refund_id=?, refund_amount=?, refunded_at=strftime('%Y-%m-%dT%H:%M:%SZ','now'), status=?, staff_note=?, handled_by=? WHERE id=?")
+    .bind(rf.id, amount, amount >= o.total ? 'refunded' : o.status, `Refund ₹${amount}: ${reason}`, me.name, id).run();
+  await H.audit(env, me, 'shop.refund', 'web_order', id, `${o.order_no} ₹${amount} ${reason}`);
+  return [200, null, { refund_id: rf.id, amount }];
+}
+async function adminItems(env) {
+  const { results } = await env.DB.prepare(`${ITEM_SQL} WHERE i.active=1 AND i.sellable=1 AND i.price > 0 ORDER BY i.web_sell DESC, d.name, i.name`).all();
+  return (results || []).filter(i => !isPharmacy(i) && !['EMS-PKG', 'EMS-ACADEMY'].includes(i.code)).map(i => ({ id: i.id, code: i.code, name: i.name, kind: i.kind, dept: i.dept_name, category: i.category,
+    web_sell: i.web_sell, web_price: i.web_price, web_title: i.web_title, web_desc: i.web_desc, web_cat: i.web_cat || defaultCat(i), web_image: i.web_image, web_order: i.web_order,
+    list: listIncl(i), price: priceOf(i), track_stock: i.track_stock, on_hand: Math.round((i.on_hand || 0) * 100) / 100, ems: /ems/i.test(i.name) }));
+}
+async function saveWebItem(env, me, id, b, H) {
+  const i = await env.DB.prepare(`${ITEM_SQL} WHERE i.id=?`).bind(id).first();
+  if (!i || !i.active || !i.sellable) return [400, 'Choose an active, billable item.'];
+  if (isPharmacy(i)) return [400, 'Medicines cannot be sold online.'];
+  const list = listIncl(i);
+  let wp = b.web_price === '' || b.web_price == null ? null : r2(b.web_price);
+  if (wp != null && !(wp > 0)) return [400, 'Enter a valid online price.'];
+  if (wp != null && wp > list) return [400, `The online price can't be above the list price (₹${list} incl. GST).`];
+  if (wp === list) wp = null;
+  const cat = CATS.includes(b.web_cat) ? b.web_cat : defaultCat(i);
+  await env.DB.prepare('UPDATE cl_items SET web_sell=?, web_price=?, web_title=?, web_desc=?, web_cat=?, web_order=? WHERE id=?')
+    .bind(b.web_sell ? 1 : 0, wp, nz(clean(b.web_title, 90)), nz(clean(b.web_desc, 300)), cat, parseInt(b.web_order, 10) || 0, id).run();
+  await H.audit(env, me, 'shop.item', 'item', id, `${i.name}: ${b.web_sell ? 'online' : 'off'} ₹${wp ?? list}`);
+  return [200, null, { price: wp ?? list }];
+}
+async function saveImage(env, me, id, b, H) {
+  const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(String(b.data || ''));
+  if (!m) return [400, 'Choose a JPG, PNG or WebP photo.'];
+  const bytes = Uint8Array.from(atob(m[2]), c => c.charCodeAt(0));
+  if (bytes.length > 1500000) return [400, 'The photo is too large (max 1.5 MB).'];
+  const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
+  const key = `shop/item-${id}-${Date.now().toString(36)}.${ext}`;
+  await env.CVS.put(key, bytes, { httpMetadata: { contentType: `image/${m[1]}` } });
+  const old = await env.DB.prepare('SELECT web_image FROM cl_items WHERE id=?').bind(id).first();
+  await env.DB.prepare('UPDATE cl_items SET web_image=? WHERE id=?').bind(key, id).run();
+  if (old && old.web_image) await env.CVS.delete(old.web_image).catch(() => {});
+  await H.audit(env, me, 'shop.image', 'item', id, key);
+  return [200, null, { web_image: key }];
+}

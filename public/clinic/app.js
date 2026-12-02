@@ -4,11 +4,12 @@ import {
   inr, initials, first, prettyPhone, wa, pill, BASE, CLINIC_PHONE,
 } from '../ems/core.js?v=15';
 import { leadFollowModal, fuSummary } from '../ems/leadfu.js?v=1';
+import { viewShop } from './shop.js?v=1';
 
 const app = document.getElementById('app');
 let ME, B, MAIN, CAT = null;
 const NAV = [['', 'layout-dashboard', 'Today'], ['appointments', 'calendar-days', 'Appointments'], ['patients', 'users', 'Patients'], ['billing', 'receipt', 'Billing'],
-  ['payments', 'wallet', 'Payments'], ['stock', 'package', 'Stock'], ['leads', 'inbox', 'Leads'], ['reports', 'line-chart', 'Reports']];
+  ['payments', 'wallet', 'Payments'], ['stock', 'package', 'Stock'], ['leads', 'inbox', 'Leads'], ['shop', 'badge-indian-rupee', 'Online shop'], ['reports', 'line-chart', 'Reports']];
 const ST = { booked: 'Booked', arrived: 'Arrived', in_treatment: 'In treatment', completed: 'Completed', no_show: 'No-show', cancelled: 'Cancelled', draft: 'Draft', final: 'Final', billed: 'Billed', package: 'Package', no_charge: 'No charge' };
 const st = (s, label) => pill(s, label || ST[s] || s);
 const money = n => '₹' + (Math.round((n || 0) * 100) / 100).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
@@ -65,7 +66,7 @@ function login(note) {
 function mount() {
   app.innerHTML = `<div class="shell"><aside class="side">
     <div class="brand"><img src="/img/hasta-emblem.webp" alt="" width="34" height="34"><div><b>Hasta Clinic</b><span>${esc(B.settings.trade_name)}</span></div></div>
-    <nav class="nav" aria-label="Main">${(ME.limited ? [['attendance', 'clock', 'My attendance'], ['documents', 'file-text', 'My documents']] : (canManage() ? NAV.slice(0, 5).concat([['expenses', 'circle-dollar-sign', 'Expenses']], NAV.slice(5)) : NAV).concat([['attendance', 'clock', 'My attendance'], ['documents', 'file-text', 'My documents']], hrUser() || isDoc() ? [['staff', 'calendar-check', 'Staff']] : [])).map(([k, ic, l]) => `<a href="#/${k}" data-k="${k}">${icon(ic, 20)}<span>${l}</span>${k === 'leads' ? '<i class="badge" data-b hidden></i>' : k === '' ? '<i class="badge alert" data-tb hidden></i>' : k === 'documents' ? '<i class="badge alert" data-db hidden></i>' : ''}</a>`).join('')}
+    <nav class="nav" aria-label="Main">${(ME.limited ? [['attendance', 'clock', 'My attendance'], ['documents', 'file-text', 'My documents']] : (canManage() ? NAV.slice(0, 5).concat([['expenses', 'circle-dollar-sign', 'Expenses']], NAV.slice(5)) : NAV).concat([['attendance', 'clock', 'My attendance'], ['documents', 'file-text', 'My documents']], hrUser() || isDoc() ? [['staff', 'calendar-check', 'Staff']] : [])).map(([k, ic, l]) => `<a href="#/${k}" data-k="${k}">${icon(ic, 20)}<span>${l}</span>${k === 'leads' ? '<i class="badge" data-b hidden></i>' : k === 'shop' ? '<i class="badge" data-sb hidden></i>' : k === '' ? '<i class="badge alert" data-tb hidden></i>' : k === 'documents' ? '<i class="badge alert" data-db hidden></i>' : ''}</a>`).join('')}
       ${ME.limited ? '' : `<div class="nav-sep"></div><a href="#/settings" data-k="settings">${icon('settings', 20)}<span>Settings</span></a>`}</nav>
     <div class="me"><span class="avatar">${esc(initials(ME.name))}</span><div><b>${esc(ME.name)}</b><span>${ME.admin ? 'Admin' : ME.role === 'manager' ? 'Manager' : 'Team'}</span></div>
       <button data-logout aria-label="Sign out" title="Sign out">${icon('log-out', 18)}</button></div>
@@ -99,6 +100,7 @@ async function route() {
     else if (top === 'payments') await viewPayments(q.get('from') || today(), q.get('to') || today());
     else if (top === 'expenses') await viewExpenses(q.get('from') || today().slice(0, 8) + '01', q.get('to') || today());
     else if (top === 'leads') await viewLeads(q.get('s') || 'open', q.get('ch') || '');
+    else if (top === 'shop') await viewShop(MAIN, q.get('tab') || 'orders', q, { go, route, badge: refreshShopBadge });
     else if (top === 'stock') await viewStock(q.get('tab') || 'stock', q);
     else if (top === 'po') await viewPO(parts[1] === 'new' ? null : +parts[1]);
     else if (top === 'grn') await (parts[1] === 'new' ? newGRN(+q.get('po') || null) : viewGRN(+parts[1]));
@@ -110,6 +112,7 @@ async function route() {
   if (ME.limited) return;
   checkAlerts();
   refreshLeadBadge();
+  refreshShopBadge();
 }
 async function catalogue() { if (!CAT) CAT = (await api('/clinic/catalogue')).items; return CAT; }
 const billable = () => (CAT || []).filter(i => i.sellable);
@@ -233,6 +236,9 @@ function alertsModal() {
     } });
 }
 
+function refreshShopBadge() {
+  api('/clinic/shop/orders?status=paid').then(r => { const b = app.querySelector('[data-sb]'); const n = r.counts.paid || 0; if (b) { b.hidden = !n; b.textContent = n; b.title = `${n} paid online order${n === 1 ? '' : 's'} to handle`; } }).catch(() => {});
+}
 function refreshLeadBadge() {
   api('/clinic/leads?status=due').then(r => { const b = app.querySelector('[data-b]'); const n = (r.counts.new || 0) + (r.counts.due || 0); if (b) { b.hidden = !n; b.textContent = n; b.title = `${r.counts.new} new, ${r.counts.due} follow-ups due`; } }).catch(() => {});
 }

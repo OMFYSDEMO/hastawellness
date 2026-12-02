@@ -9,6 +9,8 @@ import { academyPage, academyApply, purgeAcademyDocs } from './admissions.js';
 import { disciplineDaily } from './discipline.js';
 import { dutyDaily } from './duty.js';
 import { handleClinic } from './clinic.js';
+import { shopPage, orderPage, shopImage, handleShopApi } from './shop.js';
+import { policyPage, POLICY_PATHS } from './policies.js';
 import { handleCareers, handleApply, handleAdminJobs, handleAdminApplications, handleAdminCv, careerSitemapPaths, purgeOldApplications } from './careers.js';
 // Hasta Wellness — Cloudflare Worker
 // Serves the static site (./public) and a small lead-capture API.
@@ -49,6 +51,12 @@ export default {
     try {
       if (path === '/api/lead') return await handleLead(request, env, ctx);
       if (path === '/api/instagram/webhook') return await handleInstagram(request, env, url, ctx);
+      if (path === '/api/shop/order' || path === '/api/shop/verify' || path === '/api/razorpay/webhook') return await handleShopApi(request, env, url, ctx, path);
+      if (path === '/shop' || path === '/terms' || path === '/refund-policy' || path === '/delivery-policy' || path === '/contact') return new Response(null, { status: 301, headers: { location: path + '/' + url.search } });
+      if (path === '/shop/' && request.method === 'GET') return await shopPage(env, url);
+      if (path === '/shop/order/' && request.method === 'GET') return await orderPage(env, url);
+      if (path.startsWith('/shop-img/') && request.method === 'GET') return await shopImage(env, path.slice(10));
+      if (POLICY_PATHS.includes(path) && request.method === 'GET') return policyPage(url, path);
       if (path === '/admin' || path === '/admin/') return await handleAdmin(request, env, url);
       if (path === '/admin.csv') return await handleCsv(request, env);
       if (path === '/admin/jobs' || path.startsWith('/admin/jobs/')) return await handleAdminJobs(request, env, url);
@@ -66,7 +74,7 @@ export default {
     const SHORT = { '/ig': 'instagram', '/fb': 'facebook', '/wa': 'whatsapp', '/gmb': 'google' };
     if (SHORT[path]) return new Response(null, { status: 302, headers: { location: `/?src=${SHORT[path]}#book`, 'cache-control': 'no-store', 'set-cookie': channelCookie(url, SHORT[path]) } });
     if (path === '/robots.txt') return robots(url);
-    if (path === '/sitemap.xml') return sitemap(url, ['/academy/', ...(await careerSitemapPaths(env).catch(() => []))]);
+    if (path === '/sitemap.xml') return sitemap(url, ['/academy/', '/shop/', ...POLICY_PATHS, ...(await careerSitemapPaths(env).catch(() => []))]);
     const res = await serveAsset(request, env, url);
     // Remember where the visitor came from (Instagram, Facebook, Google…) so a later enquiry is tagged with it.
     const ch = request.method === 'GET' ? channelFromVisit(request, url) : null;

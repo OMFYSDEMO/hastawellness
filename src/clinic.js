@@ -16,6 +16,7 @@
 import { PDFDocument, StandardFonts, rgb } from './vendor/pdf-lib.esm.min.js';
 import { json, sameOrigin, clean, nz, h, normalisePhone, sha256 } from './util.js';
 import { verifySecret, hashSecret, handleEms } from './ems.js';
+import { shopAdminRoute } from './shop.js';
 import { stockRoute, stockOutForInvoice, stockBackForInvoice, stockAlertStmts, stockAlertsFrom } from './stock.js';
 import { careRoute, uploadPhoto, recallStmt } from './care.js';
 import { hrRoute, kioskRoute, scanRoute, uploadSickCert } from './hr.js';
@@ -52,7 +53,7 @@ export const EMS_ITEM = 'EMS-PKG';
 export const ACADEMY_ITEM = 'EMS-ACADEMY';
 // Items billed only by the platform itself (EMS app packages, Academy course fees): label, price and discount locked.
 const LOCKED = [EMS_ITEM, ACADEMY_ITEM];
-export const MODES = { cash: 'Cash', upi: 'UPI', card: 'Card (POS)', bank: 'Bank transfer', finance: 'Healthcare finance' };
+export const MODES = { cash: 'Cash', upi: 'UPI', card: 'Card (POS)', bank: 'Bank transfer', finance: 'Healthcare finance', online: 'Online (Razorpay)' };
 export const APPT_STATUS = ['booked', 'arrived', 'in_treatment', 'completed', 'no_show', 'cancelled'];
 const HOURS = { 0: ['10:00', '16:00'], 1: ['10:00', '20:30'], 2: ['10:00', '20:30'], 3: ['10:00', '20:30'], 4: ['10:00', '20:30'], 5: ['10:00', '20:30'], 6: ['10:00', '20:30'] };
 const DEFAULT_DEPTS = [['Dental', '#2f6f8f'], ['Skin & Aesthetics', '#b0607a'], ['Hair', '#8a6a2f'], ['Wellness', '#34595e'], ['Body Contouring', '#6b4a8f'], ['General / Clinic', '#5e6d6c']];
@@ -125,9 +126,9 @@ function shell(base) {
 <link rel="icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=11">
-<link rel="modulepreload" href="/clinic/app.js?v=46"><link rel="modulepreload" href="/ems/core.js?v=15">
+<link rel="modulepreload" href="/clinic/app.js?v=47"><link rel="modulepreload" href="/ems/core.js?v=15">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/clinic/app.js?v=46"></script></body></html>`;
+<script type="module" src="/clinic/app.js?v=47"></script></body></html>`;
 }
 
 // Attendance screen for the clinic desktop: shows the rotating clock-in QR code.
@@ -292,6 +293,7 @@ async function route(request, env, url, p, base) {
   if (p === '/reports/outstanding' && m === 'GET') return api({ ok: true, invoices: await outstanding(env) });
 
   // Stock & purchasing (src/stock.js)
+  { const sh = await shopAdminRoute(request, env, me, p, m, b, q, { api, done, canManage, audit, createInvoiceWithLines, finalise, recordPayment, savePatient }); if (sh) return sh; }
   const sr = await stockRoute(request, env, me, p, m, b, q);
   if (sr) return sr;
   // Care records: notes, dental chart, plans, recalls, photos (src/care.js)

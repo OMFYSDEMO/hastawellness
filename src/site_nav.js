@@ -37,6 +37,26 @@ export const NAV_LINKS = [
     "EMS trainer course"
   ],
   [
+    "/shop/",
+    "Shop & pay online"
+  ],
+  [
+    "/contact/",
+    "Contact us"
+  ],
+  [
+    "/terms/",
+    "Terms"
+  ],
+  [
+    "/refund-policy/",
+    "Refund policy"
+  ],
+  [
+    "/delivery-policy/",
+    "Delivery policy"
+  ],
+  [
     "/",
     "Home"
   ],
