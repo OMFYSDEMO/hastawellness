@@ -9,7 +9,32 @@ export async function authorised(request, env) {
   const i = decoded.indexOf(':');
   const user = decoded.slice(0, i), pass = decoded.slice(i + 1);
   const [a, b] = await Promise.all([sha256(`${user}:${pass}`), sha256(`hasta:${env.ADMIN_PASSWORD}`)]);
-  return a === b;
+  if (a === b) return true;
+  // Website admin (enquiries, jobs, applications) also accepts the personal login of an active admin or manager.
+  const username = user.trim().toLowerCase().slice(0, 40);
+  if (!username || username === 'hasta' || !pass || !env.DB) return false;
+  const hit = STAFF_OK.get(a);
+  if (hit && hit > Date.now()) return true;
+  const key = 'u:' + username;
+  const n = await env.DB.prepare("SELECT COUNT(*) n FROM ems_login_attempts WHERE key=? AND at > strftime('%Y-%m-%dT%H:%M:%SZ','now','-15 minutes')").bind(key).first().catch(() => null);
+  if (n && n.n >= 8) return false;
+  const u = await env.DB.prepare("SELECT pass_hash FROM ems_staff WHERE username=? AND active=1 AND role IN ('admin','manager')").bind(username).first();
+  if (u && await checkPbkdf2(pass.slice(0, 200), u.pass_hash)) { STAFF_OK.set(a, Date.now() + 10 * 60000); return true; }
+  await env.DB.prepare('INSERT INTO ems_login_attempts (key) VALUES (?)').bind(key).run().catch(() => {});
+  return false;
+}
+// Successful staff logins, cached briefly per isolate so each admin page doesn't re-run PBKDF2.
+const STAFF_OK = new Map();
+async function checkPbkdf2(secret, stored) {
+  if (!stored) return false;
+  const [kind, iter, salt, hash] = stored.split('$');
+  if (kind !== 'pbkdf2') return false;
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: Uint8Array.from(atob(salt), c => c.charCodeAt(0)), iterations: parseInt(iter, 10) }, key, 256);
+  const got = btoa(String.fromCharCode(...new Uint8Array(bits)));
+  let diff = got.length ^ hash.length;
+  for (let i = 0; i < Math.min(got.length, hash.length); i++) diff |= got.charCodeAt(i) ^ hash.charCodeAt(i);
+  return diff === 0;
 }
 
 export function authResponse(state) {
