@@ -273,6 +273,12 @@ export async function shopAdminRoute(request, env, me, p, m, b, q, H) {
   const { api, done, canManage } = H;
   const deny = () => api({ ok: false, error: 'Managers or admins only.' }, 403);
   let r;
+  if (p === '/shop/check' && m === 'GET') {
+    if (!keysOk(env)) return api({ ok: false, error: 'No Razorpay keys are saved in Cloudflare.' });
+    const key = String(env.RAZORPAY_KEY_ID);
+    try { await rzp(env, 'GET', '/orders?count=1'); return api({ ok: true, key: key.slice(0, 12) + '…' + key.slice(-4), mode: key.startsWith('rzp_live_') ? 'live' : 'test', webhook: !!env.RAZORPAY_WEBHOOK_SECRET }); }
+    catch (e) { return api({ ok: false, key: key.slice(0, 12) + '…' + key.slice(-4), error: `Razorpay said: ${e.message}${e.status === 401 ? ' — the Key ID and Key Secret in Cloudflare are not a matching pair, or the key has an IP whitelist.' : ''}` }); }
+  }
   if (p === '/shop/pause' && m === 'POST') { if (!canManage(me)) return deny(); const v = b.paused ? '1' : '0';
     await env.DB.prepare("INSERT INTO cl_settings (key, value) VALUES ('shop_paused', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(v).run();
     await H.audit(env, me, 'shop.pause', 'settings', null, v === '1' ? 'checkout paused' : 'checkout opened'); return api({ ok: true, paused: v === '1' }); }
