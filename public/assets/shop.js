@@ -55,7 +55,7 @@
       return loadRzp().then(function () {
         var done = function (url) { location.href = url; };
         var back = '/shop/order/?no=' + encodeURIComponent(o.order_no) + '&t=' + o.token;
-        var rz = new Razorpay({ key: o.key, amount: o.amount, currency: 'INR', name: 'Hasta Wellness', description: 'Order ' + o.order_no, order_id: o.rp_order_id, prefill: o.prefill,
+        var rz = new Razorpay({ key: o.key, amount: o.amount, currency: 'INR', name: 'Hasta Wellness', description: 'Order ' + o.order_no + ' · HASWEL CARE Pvt Ltd', order_id: o.rp_order_id, prefill: o.prefill,
           notes: { order_no: o.order_no }, theme: { color: '#34595e' },
           handler: function (resp) {
             fetch('/api/shop/verify', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ order_no: o.order_no, token: o.token, razorpay_order_id: resp.razorpay_order_id, razorpay_payment_id: resp.razorpay_payment_id, razorpay_signature: resp.razorpay_signature }) })
