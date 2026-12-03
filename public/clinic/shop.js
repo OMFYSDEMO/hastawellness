@@ -1,5 +1,5 @@
 // Online shop (website orders paid through Razorpay) — clinic app screens.
-import { api, esc, icon, toast, modal, formData, busy, field, inp, sel, emptyState, inr, initials, first, wa } from '../ems/core.js?v=15';
+import { BASE, api, esc, icon, toast, modal, formData, busy, field, inp, sel, emptyState, inr, initials, first, wa } from '../ems/core.js?v=15';
 
 const ST = { pending: ['Awaiting payment', 'muted'], paid: ['Paid — to handle', 'gold'], ready: ['Ready / booked', 'teal'], done: ['Completed', 'good'], cancelled: ['Cancelled', 'muted'], refunded: ['Refunded', 'alert'], failed: ['Payment failed', 'muted'] };
 const badge = s => { const [l, c] = ST[s] || [s, 'muted']; return `<span class="pill" style="background:var(--${c === 'muted' ? 'line' : c + '-soft'},#eee);color:var(--${c === 'muted' ? 'ink-2' : c},#333)">${esc(l)}</span>`; };
@@ -74,54 +74,244 @@ function refundModal(o, after) {
     } });
 }
 
+/* ---------------- What the website sells: smart listing ---------------- */
+const CSS = `<style>
+.sh-sum{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
+.sh-sum .k{background:var(--card,#fff);border:1px solid var(--line,#e5e5e5);border-radius:12px;padding:12px 14px;cursor:pointer}
+.sh-sum .k b{display:block;font-size:22px}.sh-sum .k.on{outline:2px solid var(--teal,#34595e)}
+.sh-sug{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px;margin-bottom:14px}
+.sh-sug .c{flex:0 0 220px;border:1px dashed var(--teal,#34595e);border-radius:12px;padding:12px;background:var(--teal-soft,#eef4f4)}
+.sh-row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.sh-th{width:52px;height:52px;border-radius:10px;background:#eef1f1 center/cover no-repeat;flex:0 0 52px;display:grid;place-items:center;color:#9aa}
+.sh-miss{display:inline-block;font-size:11.5px;padding:1px 7px;border-radius:99px;background:#fff4e0;color:#8a5a00;margin:3px 4px 0 0}
+.sh-miss.ok{background:#e5f3ea;color:#287a47}.sh-miss.ai{background:#efeafd;color:#5b3fb5}
+.sh-bar{position:sticky;bottom:10px;z-index:5;display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:#1f3a3d;color:#fff;border-radius:14px;padding:10px 14px;margin-top:12px;box-shadow:0 8px 24px rgba(0,0,0,.2)}
+.sh-ed{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px}@media(max-width:820px){.sh-ed{grid-template-columns:1fr}}
+.sh-pv{position:sticky;top:0;border:1px solid var(--line,#e5e5e5);border-radius:14px;overflow:hidden;background:#fff;align-self:start}
+.sh-pv .im{aspect-ratio:1;background:#eef1f1 center/cover no-repeat;display:grid;place-items:center;color:#9aa;font-size:13px}
+.sh-pv .bd{padding:12px}.sh-pv .sec{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#6b8b8e}
+.sh-pv h4{margin:4px 0 6px;font-size:16px}.sh-pv p{font-size:13px;color:#555;margin:0 0 10px;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.sh-drop{border:2px dashed var(--line,#cfd8d8);border-radius:12px;padding:14px;text-align:center;cursor:pointer;font-size:13px;color:#567}
+.sh-drop.over{border-color:var(--teal,#34595e);background:var(--teal-soft,#eef4f4)}
+.sh-ai{display:flex;gap:8px;align-items:flex-end;background:#f6f3ff;border:1px solid #e3dcfb;border-radius:12px;padding:10px}
+.sh-chips button{margin:4px 4px 0 0}
+</style>`;
+// What a listing still needs before it looks right on the website.
+function checks(i) {
+  return [
+    ['Photo', !!i.web_image],
+    ['Description', (i.web_desc || '').length >= 60],
+    ['Checked by staff', !i.web_ai],
+    ...(i.kind === 'product' && i.track_stock ? [['In stock', i.on_hand > 0]] : []),
+  ];
+}
+const needsWork = i => i.web_sell && checks(i).some(c => !c[1]);
+const missChips = i => i.web_sell ? checks(i).filter(c => !c[1]).map(([l]) => l === 'Checked by staff' ? '<span class="sh-miss ai">✦ auto-written — check</span>' : `<span class="sh-miss">${l === 'In stock' ? 'out of stock' : 'no ' + l.toLowerCase()}</span>`).join('') || '<span class="sh-miss ok">ready</span>' : '';
+const thumb = i => `<span class="sh-th" style="${i.web_image ? `background-image:url('${BASE}/shop-img/${esc(i.web_image)}')` : ''}">${i.web_image ? '' : icon('camera', 18)}</span>`;
+
 async function viewItems(el, q, ctx) {
-  const { items, cats } = await api('/clinic/shop/items');
-  let only = q.get('only') !== '0', term = '';
+  const D = await api('/clinic/shop/items');
+  const { items, cats } = D;
+  let view = q.get('v') || (items.some(i => i.web_sell) ? 'online' : 'all'), term = '';
+  const picked = new Set();
+  const online = items.filter(i => i.web_sell), work = online.filter(needsWork);
+  const sugg = items.filter(i => !i.web_sell && !i.ems && i.sold90 > 0).sort((a, b) => b.sold90 - a.sold90).slice(0, 8);
+  const reload = v => ctx.go(`#/shop?tab=items&v=${v || view}&r=${Date.now()}`);
   const draw = () => {
     const t = term.toLowerCase();
-    const list = items.filter(i => (!only || i.web_sell) && (!t || `${i.name} ${i.web_title || ''} ${i.dept || ''} ${i.category || ''}`.toLowerCase().includes(t))).slice(0, 300);
-    el.querySelector('[data-list]').innerHTML = list.length ? list.map(i => `<div class="row" style="flex-wrap:wrap"><div class="grow" style="min-width:220px"><b>${esc(i.web_title || i.name)}</b> ${i.web_sell ? '<span class="pill" style="background:var(--good-soft,#e5f3ea);color:var(--good,#287a47)">Online</span>' : ''}${i.ems ? ' <span class="pill" style="background:#fdeaea;color:#a33">EMS — keep off the website</span>' : ''}
-        <span class="small muted" style="display:block">${esc(i.dept || '')}${i.category ? ' · ' + esc(i.category) : ''} · ${esc(i.web_cat)}${i.kind === 'product' && i.track_stock ? ` · ${i.on_hand} in stock` : ''}${i.web_image ? ' · photo ✓' : ''}</span></div>
+    const pool = view === 'online' ? online : view === 'work' ? work : view === 'off' ? items.filter(i => !i.web_sell) : items;
+    const list = pool.filter(i => !t || `${i.name} ${i.web_title || ''} ${i.dept || ''} ${i.category || ''}`.toLowerCase().includes(t)).slice(0, 300);
+    el.querySelectorAll('[data-v]').forEach(b => b.classList.toggle('on', b.dataset.v === view));
+    el.querySelector('[data-list]').innerHTML = list.length ? list.map(i => `<div class="row sh-row">
+      <input type="checkbox" data-p="${i.id}" ${picked.has(i.id) ? 'checked' : ''} ${i.ems ? 'disabled' : ''} aria-label="Select ${esc(i.name)}">${thumb(i)}
+      <div class="grow" style="min-width:200px"><b>${esc(i.web_title || i.name)}</b> ${i.web_sell ? '<span class="pill" style="background:var(--good-soft,#e5f3ea);color:var(--good,#287a47)">Online</span>' : ''}${i.ems ? ' <span class="pill" style="background:#fdeaea;color:#a33">EMS — keep off the website</span>' : ''}
+        <span class="small muted" style="display:block">${esc(i.dept || '')}${i.category ? ' · ' + esc(i.category) : ''} · ${esc(i.web_cat)}${i.kind === 'product' && i.track_stock ? ` · ${i.on_hand} in stock` : ''}${i.sold90 ? ` · ${i.sold90} sold in 90 days` : ''}</span>${missChips(i)}</div>
       <div style="text-align:right"><b>${inr(i.price)}</b>${i.price < i.list ? `<div class="small muted"><s>${inr(i.list)}</s></div>` : '<div class="small muted">incl. GST</div>'}</div>
-      <button class="btn sm ${i.web_sell ? 'ghost' : ''}" data-e="${i.id}">${icon('pencil', 15)}${i.web_sell ? 'Edit' : 'Sell online'}</button></div>`).join('') : emptyState('package', only ? 'Nothing is sold online yet. Untick "Online only" and choose items to add.' : 'No items match.');
-    el.querySelectorAll('[data-e]').forEach(b => b.onclick = () => itemModal(items.find(i => i.id === +b.dataset.e), cats, () => ctx.route()));
+      <button class="btn sm ${i.web_sell ? 'ghost' : ''}" data-e="${i.id}" ${i.ems ? 'disabled' : ''}>${icon(i.web_sell ? 'pencil' : 'sparkles', 15)}${i.web_sell ? 'Edit' : 'Sell online'}</button></div>`).join('')
+      : emptyState('package', view === 'work' ? 'Every online listing is complete.' : view === 'online' ? 'Nothing is sold online yet. Pick items from "Not online" or use the suggestions above.' : 'No items match.');
+    el.querySelectorAll('[data-e]').forEach(b => b.onclick = () => itemModal(items.find(i => i.id === +b.dataset.e), D, () => reload()));
+    el.querySelectorAll('[data-p]').forEach(c => c.onchange = () => { c.checked ? picked.add(+c.dataset.p) : picked.delete(+c.dataset.p); bar(); });
+    bar();
   };
-  el.innerHTML = `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px"><input class="in" data-q placeholder="Search the price list" style="max-width:320px">
-    <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-only ${only ? 'checked' : ''}> Online only</label>
-    <span class="small muted">Medicines, EMS packages and items without a price can't be sold online.</span></div>
-    <section class="panel flush"><div class="rows" data-list></div></section>`;
+  const bar = () => {
+    const b = el.querySelector('[data-bar]');
+    if (!picked.size) { b.hidden = true; return; }
+    const sel = items.filter(i => picked.has(i.id)), anyOff = sel.some(i => !i.web_sell), anyOn = sel.some(i => i.web_sell);
+    b.hidden = false;
+    b.innerHTML = `<b>${picked.size} selected</b><span style="flex:1"></span>
+      ${anyOff ? `<button class="btn sm gold" data-b="on">${icon('sparkles', 15)}Put online — write text automatically</button>` : ''}
+      ${anyOn ? `<button class="btn sm" data-b="rewrite" style="background:#fff;color:#1f3a3d">${icon('refresh-cw', 15)}Rewrite text</button><button class="btn sm" data-b="off" style="background:#fff;color:#1f3a3d">${icon('eye-off', 15)}Take offline</button>` : ''}
+      <button class="btn sm quiet" data-b="clear" style="color:#fff">Clear</button>`;
+    b.querySelectorAll('[data-b]').forEach(x => x.onclick = () => {
+      const a = x.dataset.b;
+      if (a === 'clear') { picked.clear(); draw(); return; }
+      if (a === 'rewrite' && !confirmRewrite(sel)) return;
+      const ids = [...picked].filter(id => { const i = items.find(z => z.id === id); return a === 'on' ? !i.web_sell : a === 'rewrite' || a === 'off' ? i.web_sell : true; });
+      busy(x, () => api('/clinic/shop/items/bulk', { method: 'POST', body: { ids, online: a !== 'off', rewrite: a === 'rewrite' } }), true)
+        .then(r => { toast(a === 'off' ? `${r.done} taken offline` : `${r.done} online${r.ai ? ` · ${r.ai} written by AI` : ''}${r.template ? ` · ${r.template} from template` : ''}${r.skipped.length ? ` · skipped ${r.skipped.length}` : ''}`); if (r.skipped.length) setTimeout(() => toast('Skipped: ' + r.skipped.join(', '), true), 300); reload(a === 'off' ? 'off' : 'work'); })
+        .catch(e => toast(e.message, true));
+    });
+  };
+  const confirmRewrite = sel => window.confirm(`Replace the website name and description of ${sel.filter(i => i.web_sell).length} online item(s) with new automatic text? You can edit each one afterwards.`);
+  const photos = online.filter(i => !i.web_image).length, autoText = online.filter(i => i.web_ai).length;
+  el.innerHTML = `${CSS}
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+      ${D.admin ? `<button class="btn gold" data-new>${icon('plus', 18)}New product or service</button>` : ''}
+      ${work.length ? `<button class="btn ghost" data-fix>${icon('sparkles', 16)}Fill missing text</button>` : ''}
+      <span class="small muted">${D.ai ? `${icon('sparkles', 13)} AI writing is on` : 'Automatic text uses templates'} · medicines and EMS are never sold online</span></div>
+    <div class="sh-sum">
+      <div class="k" data-v="online"><b>${online.length}</b><span class="small muted">online now</span></div>
+      <div class="k" data-v="work"><b style="color:${work.length ? '#b06d00' : 'inherit'}">${work.length}</b><span class="small muted">need attention${photos ? ` · ${photos} no photo` : ''}${autoText ? ` · ${autoText} to check` : ''}</span></div>
+      <div class="k" data-v="off"><b>${items.length - online.length}</b><span class="small muted">in price list, not online</span></div>
+      <div class="k" data-v="all"><b>${items.length}</b><span class="small muted">all sellable items</span></div></div>
+    ${sugg.length ? `<h4 style="margin:0 0 8px">${icon('trending-up', 16)} Popular at the clinic, not online yet</h4><div class="sh-sug">${sugg.map(i => `<div class="c"><b>${esc(i.name)}</b><div class="small muted">${i.sold90} sold to ${i.buyers90} client${i.buyers90 === 1 ? '' : 's'} in 90 days · ${inr(i.list)}</div>
+      <button class="btn sm" style="margin-top:8px" data-quick="${i.id}">${icon('sparkles', 14)}Add to shop</button></div>`).join('')}</div>` : ''}
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px"><input class="in" data-q placeholder="Search the price list" style="max-width:320px">
+      <label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-all> Select all shown</label></div>
+    <section class="panel flush"><div class="rows" data-list></div></section><div class="sh-bar" data-bar hidden></div>`;
+  el.querySelectorAll('[data-v]').forEach(b => b.onclick = () => { view = b.dataset.v; picked.clear(); draw(); });
   el.querySelector('[data-q]').oninput = e => { term = e.target.value; draw(); };
-  el.querySelector('[data-only]').onchange = e => { only = e.target.checked; draw(); };
+  el.querySelector('[data-all]').onchange = e => { el.querySelectorAll('[data-p]:not([disabled])').forEach(c => { c.checked = e.target.checked; e.target.checked ? picked.add(+c.dataset.p) : picked.delete(+c.dataset.p); }); bar(); };
+  const nb = el.querySelector('[data-new]'); if (nb) nb.onclick = () => newModal(D, id => reload('work'));
+  const fx = el.querySelector('[data-fix]'); if (fx) fx.onclick = () => busy(fx, () => api('/clinic/shop/items/bulk', { method: 'POST', body: { ids: work.filter(i => (i.web_desc || '').length < 60 || !i.web_title).map(i => i.id), online: true } }), true)
+    .then(r => { toast(r.done ? `Text written for ${r.done} item(s). Check them, then add photos.` : 'All descriptions are already filled. Add the missing photos.'); reload('work'); }).catch(e => toast(e.message, true));
+  el.querySelectorAll('[data-quick]').forEach(b => b.onclick = () => busy(b, () => api('/clinic/shop/items/bulk', { method: 'POST', body: { ids: [+b.dataset.quick], online: true } }), true)
+    .then(async () => { const fresh = await api('/clinic/shop/items'); const it = fresh.items.find(i => i.id === +b.dataset.quick); toast('Added. Check the text and add a photo.'); itemModal(it, fresh, () => reload('work')); })
+    .catch(e => toast(e.message, true)));
   draw();
 }
 
-function itemModal(i, cats, reload) {
-  modal({ title: i.name, wide: true, body: `<form data-f class="stack">
-    <label style="display:flex;gap:8px;align-items:center;font-weight:600"><input type="checkbox" name="web_sell" ${i.web_sell ? 'checked' : ''}> Show in the online shop</label>
-    <div class="grid2">${field('Name on the website', inp('web_title', i.web_title || '', `maxlength="90" placeholder="${esc(i.name)}"`))}${field('Shop section', sel('web_cat', cats, i.web_cat))}</div>
-    ${field('Short description', `<textarea class="in" name="web_desc" rows="3" maxlength="300" placeholder="What it is, who it's for, what's included">${esc(i.web_desc || '')}</textarea>`)}
-    <div class="grid2">${field('Online price incl. GST (₹)', inp('web_price', i.web_price ?? '', `type="number" step="1" min="1" max="${i.list}" placeholder="${i.list}"`), `list price ${inr(i.list)} incl. GST · leave blank to use it`)}${field('Order in the shop', inp('web_order', i.web_order || 0, 'type="number" step="1"'), 'lower shows first')}</div>
-    ${field('Photo', `<input type="file" accept="image/jpeg,image/png,image/webp" data-img class="in">`, i.web_image ? 'a photo is uploaded; choose a new one to replace it' : 'square or 4:3 works best')}
-    ${i.ems ? `<div class="notice">${icon('alert-triangle', 16)}<span>EMS prices are kept off the website. Sell EMS packages from the EMS app.</span></div>` : ''}</form>`,
+// Shared editor: website text (with AI), section, price, photo, live preview.
+function editorHTML(i, D, extraTop = '') {
+  const disc = i.list ? [0, 5, 10].map(p => [p, Math.round(i.list * (1 - p / 100))]) : [];
+  return `${CSS}<div class="sh-ed"><form data-f class="stack" onsubmit="return false">${extraTop}
+    <div class="sh-ai"><label class="f" style="flex:1;margin:0">Key facts for the writer <small>optional — e.g. "30 ml, vitamin C, for dull skin, use at night"</small><input class="in" name="hint" maxlength="300"></label>
+      <button type="button" class="btn" data-ai style="white-space:nowrap">${icon('sparkles', 16)}Write it for me</button></div>
+    <div class="small muted" data-aimsg></div>
+    <label style="display:flex;gap:8px;align-items:center;font-weight:600"><input type="checkbox" name="web_sell" ${i.web_sell !== 0 ? 'checked' : ''}> Show in the online shop</label>
+    <div class="grid2">${field('Name on the website', inp('web_title', i.web_title || '', `maxlength="90" placeholder="${esc(i.name || '')}"`))}${field('Shop section', sel('web_cat', D.cats, i.web_cat || D.cats[2]))}</div>
+    ${field('Short description', `<textarea class="in" name="web_desc" rows="4" maxlength="300" placeholder="What it is, who it's for, what's included">${esc(i.web_desc || '')}</textarea>`)}<div class="small muted" data-cnt style="margin-top:-8px"></div>
+    ${i.list ? `<div class="grid2">${field('Online price incl. GST (₹)', inp('web_price', i.web_price ?? '', `type="number" step="1" min="1" max="${i.list}" placeholder="${i.list}"`), `list price ${inr(i.list)} · blank = list price`)}${field('Order in the shop', inp('web_order', i.web_order || 0, 'type="number" step="1"'), 'lower shows first')}</div>
+    <div class="sh-chips small">Quick price: ${disc.map(([p, v]) => `<button type="button" class="btn sm ghost" data-pr="${p ? v : ''}">${p ? `${p}% off · ${inr(v)}` : `List ${inr(v)}`}</button>`).join('')}<div class="muted" data-dwarn></div></div>` : ''}
+    <div><b style="font-size:13px">Photo</b><div class="sh-drop" data-drop tabindex="0">${icon('camera', 18)}<br>Drop a photo here, click to choose, or paste (Ctrl+V)<br><span class="muted">Any phone photo works: it is cropped square and made small automatically</span></div>
+      <label class="small" style="display:flex;gap:6px;align-items:center;margin-top:6px"><input type="checkbox" data-fit> Show the whole photo (no crop, white background)</label>
+      <input type="file" accept="image/*" data-img hidden></div>
+    <div data-chk class="small"></div></form>
+    <div class="sh-pv"><div class="im" data-pim style="${i.web_image ? `background-image:url('${BASE}/shop-img/${esc(i.web_image)}')` : ''}">${i.web_image ? '' : 'No photo yet'}</div>
+      <div class="bd"><div class="sec" data-psec></div><h4 data-pt></h4><p data-pd></p><b data-pp></b> <span class="small muted" data-pl></span>
+      <div class="small muted" style="margin-top:8px">Preview of the website card</div></div></div></div>`;
+}
+function wireEditor(el, i, D) {
+  const f = el.querySelector('[data-f]');
+  const st = { photo: null, file: null, hadPhoto: !!i.web_image, edited: false };
+  const listNow = () => i.list || (f.price_incl ? Math.round(+f.price_incl.value || 0) : 0);
+  const pv = () => {
+    const L = listNow(), wp = f.web_price && +f.web_price.value > 0 ? +f.web_price.value : L;
+    el.querySelector('[data-psec]').textContent = f.web_cat.value;
+    el.querySelector('[data-pt]').textContent = f.web_title.value || (f.name ? f.name.value : i.name) || 'Item name';
+    el.querySelector('[data-pd]').textContent = f.web_desc.value || 'The description appears here.';
+    el.querySelector('[data-pp]').textContent = L ? inr(wp) : '';
+    el.querySelector('[data-pl]').innerHTML = L && wp < L ? `<s>${inr(L)}</s>` : '';
+    const n = f.web_desc.value.length; el.querySelector('[data-cnt]').textContent = `${n}/300${n && n < 60 ? ' · a little more helps customers' : ''}`;
+    const dw = el.querySelector('[data-dwarn]');
+    if (dw) { const pct = L ? Math.round((1 - wp / L) * 100) : 0; dw.innerHTML = pct > 10 ? `<span style="color:#a33">${pct}% below the list price: discounts above 10% need Dr Akshara's approval.</span>` : ''; }
+    const c = [['Name', !!(f.web_title.value || (f.name && f.name.value))], ['Description', f.web_desc.value.length >= 60], ['Photo', !!(st.photo || st.hadPhoto)]];
+    el.querySelector('[data-chk]').innerHTML = c.map(([l, ok]) => `<span class="sh-miss ${ok ? 'ok' : ''}">${ok ? '✓' : '•'} ${l}</span>`).join('');
+  };
+  f.addEventListener('input', e => { if (['web_title', 'web_desc'].includes(e.target.name)) st.edited = true; pv(); });
+  f.addEventListener('change', pv);
+  el.querySelectorAll('[data-pr]').forEach(b => b.onclick = () => { f.web_price.value = b.dataset.pr; pv(); });
+  const ai = el.querySelector('[data-ai]');
+  ai.onclick = () => {
+    if (st.edited && (f.web_desc.value || f.web_title.value) && !confirm('Replace the name and description you have typed?')) return;
+    const body = i.id ? { item_id: i.id, hint: f.hint.value } : { name: f.name.value, kind: f.kind.value, dept_id: f.dept_id.value, category: f.category.value, hint: f.hint.value };
+    busy(ai, () => api('/clinic/shop/ai-fill', { method: 'POST', body }), true).then(r => {
+      f.web_title.value = r.title; f.web_desc.value = r.desc; f.web_cat.value = r.section; st.edited = false;
+      el.querySelector('[data-aimsg]').innerHTML = r.by === 'ai' ? `${icon('sparkles', 13)} Written by AI. Read it once and change anything that isn't right. Click again for another version.` : 'Written from a template (AI was not available). Add key facts above to make it richer.';
+      pv();
+    }).catch(e => toast(e.message, true));
+  };
+  // Photo: click, drag-and-drop or paste; cropped square (or fitted) and compressed in the browser.
+  const drop = el.querySelector('[data-drop]'), fin = el.querySelector('[data-img]'), fit = el.querySelector('[data-fit]');
+  const take = async file => {
+    if (!file || !/^image\//.test(file.type)) return toast('That is not a photo.', true);
+    try { st.file = file; st.photo = await squareImage(file, fit.checked); const im = el.querySelector('[data-pim]'); im.style.backgroundImage = `url('${st.photo}')`; im.textContent = ''; drop.innerHTML = `${icon('check', 16)} Photo ready (${Math.round(st.photo.length * 0.75 / 1024)} KB). Click or drop to change.`; pv(); }
+    catch (e) { toast(e.message, true); }
+  };
+  drop.onclick = () => fin.click(); drop.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fin.click(); } };
+  fin.onchange = () => take(fin.files[0]);
+  fit.onchange = () => st.file && take(st.file);
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); take(e.dataTransfer.files[0]); };
+  const paste = e => { if (!document.body.contains(drop)) return document.removeEventListener('paste', paste); const it = [...(e.clipboardData || {}).items || []].find(x => x.type.startsWith('image/')); if (it) { e.preventDefault(); take(it.getAsFile()); } };
+  document.addEventListener('paste', paste);
+  pv();
+  return { f, st, cleanup: () => document.removeEventListener('paste', paste) };
+}
+
+function itemModal(i, D, reload) {
+  let ed;
+  modal({ title: i.web_sell ? `Edit · ${i.name}` : `Sell online · ${i.name}`, wide: true, body: editorHTML({ ...i, web_sell: 1 }, D)
+      + (i.web_ai ? `<div class="notice" style="margin-top:10px">${icon('sparkles', 16)}<span>This text was written automatically. Saving marks it as checked.</span></div>` : ''),
     actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>${icon('check', 18)}Save</button>`,
     onMount(el, close) {
-      const f = el.querySelector('[data-f]'), sv = el.querySelector('[data-save]');
+      ed = wireEditor(el, i, D);
+      const x = () => { ed.cleanup(); close(); };
+      el.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', ed.cleanup));
+      const sv = el.querySelector('[data-save]');
       sv.onclick = () => busy(sv, async () => {
-        const d = formData(f); d.web_sell = f.web_sell.checked;
+        const d = formData(ed.f); d.web_sell = ed.f.web_sell.checked; delete d.hint;
         const r = await api(`/clinic/shop/items/${i.id}`, { method: 'PUT', body: d });
-        const file = el.querySelector('[data-img]').files[0];
-        if (file) await api(`/clinic/shop/items/${i.id}/image`, { method: 'POST', body: { data: await shrink(file) } });
+        if (ed.st.photo) await api(`/clinic/shop/items/${i.id}/image`, { method: 'POST', body: { data: ed.st.photo } });
         return r;
-      }, true).then(() => { toast('Saved'); close(); reload(); }).catch(e => toast(e.message, true));
+      }, true).then(() => { toast('Saved — live on the website'); x(); reload(); }).catch(e => toast(e.message, true));
     } });
 }
-// Resize to max 1200 px and re-encode as JPEG so uploads stay small.
-function shrink(file) {
+
+function newModal(D, after) {
+  const top = `<div class="grid2">${field('Item name (price list)', inp('name', '', 'maxlength="160" required placeholder="e.g. Vitamin C Serum 30 ml"'))}${field('Type', sel('kind', [['service', 'Service / treatment'], ['product', 'Product']], 'service'))}</div>
+    <div class="grid2">${field('Department', sel('dept_id', D.depts.map(d => [d.id, d.name]), D.depts[0] && D.depts[0].id))}${field('Category', inp('category', '', 'maxlength="80" placeholder="optional, e.g. Facials"'))}</div>
+    <div class="grid2">${field('Price the customer pays (₹, incl. GST)', inp('price_incl', '', 'type="number" step="1" min="1" required'))}${field('GST rate', sel('gst_rate', [[18, '18%'], [12, '12%'], [5, '5%'], [0, '0% (exempt)']], 18), 'check with your CA if unsure')}</div>
+    <label class="small" data-stk hidden style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="track_stock" checked> Keep stock for this product (shop shows "out of stock" at zero)</label>
+    <div class="small muted" data-ex></div><hr style="border:0;border-top:1px solid var(--line,#e5e5e5);margin:4px 0">`;
+  modal({ title: 'New product or service', wide: true, body: editorHTML({ name: '', web_cat: D.cats[2], web_sell: 1 }, D, top),
+    actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>${icon('check', 18)}Add to price list and shop</button>`,
+    onMount(el, close) {
+      const ed = wireEditor(el, {}, D), f = ed.f;
+      el.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', ed.cleanup));
+      const ex = () => { const p = +f.price_incl.value || 0, g = +f.gst_rate.value; el.querySelector('[data-ex]').textContent = p ? `Billed as ₹${(p / (1 + g / 100)).toFixed(2)} + GST ${g}%` : ''; };
+      const kind = () => { el.querySelector('[data-stk]').hidden = f.kind.value !== 'product'; if (f.kind.value === 'product' && /^(Treatments|Treatment packages|Health checks)$/.test(f.web_cat.value)) f.web_cat.value = 'Skin care'; };
+      f.kind.addEventListener('change', kind); f.price_incl.addEventListener('input', ex); f.gst_rate.addEventListener('change', ex);
+      // Writing starts by itself once the name is typed, unless someone has already written the text.
+      f.name.addEventListener('change', () => { if (!f.web_title.value && !f.web_desc.value && f.name.value.trim().length > 3) el.querySelector('[data-ai]').click(); });
+      const sv = el.querySelector('[data-save]');
+      sv.onclick = () => busy(sv, async () => {
+        const d = formData(f); d.web_sell = f.web_sell.checked; d.track_stock = !!(f.track_stock && f.track_stock.checked);
+        d.web_ai = /Written by AI|template/.test(el.querySelector('[data-aimsg]').textContent) && !ed.st.edited;
+        const r = await api('/clinic/shop/new', { method: 'POST', body: d });
+        if (ed.st.photo) await api(`/clinic/shop/items/${r.id}/image`, { method: 'POST', body: { data: ed.st.photo } });
+        return r;
+      }, true).then(r => { toast(f.web_sell.checked ? 'Added to the price list and live on the website' : 'Added to the price list'); ed.cleanup(); close(); after(r.id); }).catch(e => toast(e.message, true));
+    } });
+}
+
+// Crop to a square (or fit on white), max 1000 px, WebP (JPEG fallback) — keeps uploads well under 1 MB.
+function squareImage(file, fit) {
   return new Promise((ok, no) => {
     const img = new Image(), url = URL.createObjectURL(file);
-    img.onload = () => { const s = Math.min(1, 1200 / Math.max(img.width, img.height)); const c = document.createElement('canvas'); c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
-      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(url); ok(c.toDataURL('image/jpeg', 0.85)); };
-    img.onerror = () => no(new Error('That file is not a photo we can read.'));
+    img.onload = () => {
+      const S = Math.min(1000, Math.max(img.width, img.height)), c = document.createElement('canvas'); c.width = c.height = S;
+      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, S, S);
+      if (fit) { const k = S / Math.max(img.width, img.height), w = img.width * k, h = img.height * k; g.drawImage(img, (S - w) / 2, (S - h) / 2, w, h); }
+      else { const m = Math.min(img.width, img.height); g.drawImage(img, (img.width - m) / 2, (img.height - m) / 2, m, m, 0, 0, S, S); }
+      URL.revokeObjectURL(url);
+      let out = c.toDataURL('image/webp', 0.84);
+      if (!out.startsWith('data:image/webp')) out = c.toDataURL('image/jpeg', 0.85);
+      for (let q = 0.75; out.length > 1900000 && q > 0.4; q -= 0.1) out = c.toDataURL('image/jpeg', q);
+      ok(out);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); no(new Error('That file is not a photo we can read. Try a JPG or PNG.')); };
     img.src = url;
   });
 }

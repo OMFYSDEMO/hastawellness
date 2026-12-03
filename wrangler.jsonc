@@ -19,6 +19,8 @@
       "migrations_dir": "migrations"
     }
   ],
+  // Workers AI: writes online-shop listings (name, description, section) in the clinic app.
+  "ai": { "binding": "AI" },
   "r2_buckets": [
     { "binding": "CVS", "bucket_name": "hasta-careers-cvs" }
   ],

@@ -14,6 +14,7 @@
 // create are acknowledged and ignored. Prices always come from the database, never from the browser.
 import { clean, nz, h, json, sameOrigin, normalisePhone, sha256, notify } from './util.js';
 import { chrome, htmlResponse } from './careers.js';
+import { itemFields } from './clinic.js';
 
 const SITE = 'hastawellnessclinic.com';
 const r2 = n => Math.round((Number(n) || 0) * 100) / 100;
@@ -23,23 +24,24 @@ const enc = new TextEncoder();
 const isPharmacy = i => /pharmacy/i.test(i.dept_name || '') || /^pharmacy/i.test(i.category || '');
 
 export function defaultCat(i) {
-  const c = `${i.category || ''} ${i.dept_name || ''}`.toLowerCase();
+  const c = `${i.category || ''} ${i.dept_name || ''}`.toLowerCase(), n = String(i.name || '').toLowerCase(), all = c + ' ' + n;
   if (i.kind === 'product') {
-    if (/hair/.test(c)) return 'Hair care';
-    if (/oral|dental/.test(c)) return 'Oral care';
-    if (/nutrition|supplement|wellness/.test(c)) return 'Nutrition & supplements';
-    if (/skin/.test(c)) return 'Skin care';
+    if (/hair|shampoo|minoxidil|scalp|conditioner|biotin/.test(all)) return 'Hair care';
+    if (/oral|dental|tooth|mouth ?wash|floss|aligner/.test(all)) return 'Oral care';
+    if (/nutrition|supplement|protein|vitamin|tablet|capsule|sachet|collagen|omega/.test(all) && !/serum|cream|gel/.test(n)) return 'Nutrition & supplements';
+    if (/skin|serum|cream|cleanser|face ?wash|sunscreen|spf|moisturi|toner|micellar|h2o|lotion|gel|mask|lip/.test(all)) return 'Skin care';
+    if (/wellness/.test(c)) return 'Nutrition & supplements';
     return 'Other';
   }
-  if (/diagnos|health check|blood/.test(c + ' ' + (i.name || '').toLowerCase())) return 'Health checks';
-  if (/package|combo/.test(c)) return 'Treatment packages';
+  if (/diagnos|health check|blood|profile|lab test/.test(all)) return 'Health checks';
+  if (/package|combo|sessions|\b\d+ ?x\b/.test(all)) return 'Treatment packages';
   return 'Treatments';
 }
 // Final price the customer pays (incl. GST).
 export const listIncl = i => r2(Math.round(i.price * (1 + (i.kind === 'passthrough' ? 0 : i.gst_rate) / 100)));
 export const priceOf = i => (i.web_price > 0 ? r2(i.web_price) : listIncl(i));
 const ONHAND = '(SELECT COALESCE(SUM(qty),0) FROM cl_stock_moves m WHERE m.item_id=i.id)';
-const ITEM_SQL = `SELECT i.id, i.code, i.name, i.kind, i.price, i.gst_rate, i.category, i.track_stock, i.web_sell, i.web_price, i.web_title, i.web_desc, i.web_cat, i.web_image, i.web_order, i.active, i.sellable,
+const ITEM_SQL = `SELECT i.id, i.code, i.name, i.kind, i.price, i.gst_rate, i.category, i.track_stock, i.web_sell, i.web_price, i.web_title, i.web_desc, i.web_cat, i.web_image, i.web_order, i.web_ai, i.active, i.sellable, i.dept_id,
   d.name dept_name, ${ONHAND} on_hand FROM cl_items i LEFT JOIN cl_departments d ON d.id=i.dept_id`;
 
 async function liveItems(env) {
@@ -292,8 +294,11 @@ export async function shopAdminRoute(request, env, me, p, m, b, q, H) {
   if ((r = p.match(/^\/shop\/orders\/(\d+)\/status$/)) && m === 'POST') return done(await setStatus(env, me, +r[1], b, H));
   if ((r = p.match(/^\/shop\/orders\/(\d+)\/bill$/)) && m === 'POST') return done(await billOrder(env, me, +r[1], b, H));
   if ((r = p.match(/^\/shop\/orders\/(\d+)\/refund$/)) && m === 'POST') { if (!canManage(me)) return deny(); return done(await refundOrder(env, me, +r[1], b, H)); }
-  if (p === '/shop/items' && m === 'GET') return api({ ok: true, items: await adminItems(env), cats: CATS });
+  if (p === '/shop/items' && m === 'GET') return api({ ok: true, items: await adminItems(env), cats: CATS, ai: !!env.AI, admin: !!me.admin, depts: ((await env.DB.prepare('SELECT id, name FROM cl_departments ORDER BY id').all()).results || []).filter(d => !/pharmacy/i.test(d.name)) });
   if ((r = p.match(/^\/shop\/items\/(\d+)$/)) && m === 'PUT') { if (!canManage(me)) return deny(); return done(await saveWebItem(env, me, +r[1], b, H)); }
+  if (p === '/shop/ai-fill' && m === 'POST') { if (!canManage(me)) return deny(); return done(await aiFillRoute(env, b)); }
+  if (p === '/shop/items/bulk' && m === 'POST') { if (!canManage(me)) return deny(); return done(await bulkItems(env, me, b, H)); }
+  if (p === '/shop/new' && m === 'POST') { if (!me.admin) return api({ ok: false, error: 'Only admins can add new items to the price list. Ask Clinic admin or Dr Sooraj.' }, 403); return done(await newWebItem(env, me, b, H)); }
   if ((r = p.match(/^\/shop\/items\/(\d+)\/image$/)) && m === 'POST') { if (!canManage(me)) return deny(); return done(await saveImage(env, me, +r[1], b, H)); }
   return null;
 }
@@ -393,23 +398,132 @@ async function refundOrder(env, me, id, b, H) {
   return [200, null, { refund_id: rf.id, amount, refunded: r2(already + amount) }];
 }
 async function adminItems(env) {
-  const { results } = await env.DB.prepare(`${ITEM_SQL} WHERE i.active=1 AND i.sellable=1 AND i.price > 0 ORDER BY i.web_sell DESC, d.name, i.name`).all();
+  const [{ results }, { results: sales }] = await Promise.all([
+    env.DB.prepare(`${ITEM_SQL} WHERE i.active=1 AND i.sellable=1 AND i.price > 0 ORDER BY i.web_sell DESC, d.name, i.name`).all(),
+    env.DB.prepare(`SELECT l.item_id, SUM(l.qty) q, COUNT(DISTINCT v.patient_id) pts FROM cl_invoice_lines l JOIN cl_invoices v ON v.id=l.invoice_id
+      WHERE v.status='final' AND v.invoice_date >= date('now','-90 days') AND l.item_id IS NOT NULL GROUP BY l.item_id`).all().catch(() => ({ results: [] }))]);
+  const sold = new Map((sales || []).map(x => [x.item_id, x]));
   return (results || []).filter(i => !isPharmacy(i) && !['EMS-PKG', 'EMS-ACADEMY'].includes(i.code)).map(i => ({ id: i.id, code: i.code, name: i.name, kind: i.kind, dept: i.dept_name, category: i.category,
-    web_sell: i.web_sell, web_price: i.web_price, web_title: i.web_title, web_desc: i.web_desc, web_cat: i.web_cat || defaultCat(i), web_image: i.web_image, web_order: i.web_order,
-    list: listIncl(i), price: priceOf(i), track_stock: i.track_stock, on_hand: Math.round((i.on_hand || 0) * 100) / 100, ems: /ems/i.test(i.name) }));
+    web_sell: i.web_sell, web_price: i.web_price, web_title: i.web_title, web_desc: i.web_desc, web_cat: i.web_cat || defaultCat(i), web_image: i.web_image, web_order: i.web_order, web_ai: i.web_ai,
+    list: listIncl(i), price: priceOf(i), track_stock: i.track_stock, on_hand: Math.round((i.on_hand || 0) * 100) / 100, ems: isEms(i),
+    sold90: sold.has(i.id) ? Math.round(sold.get(i.id).q) : 0, buyers90: sold.has(i.id) ? sold.get(i.id).pts : 0 }));
+}
+const isEms = i => /\bems\b/i.test(`${i.name} ${i.category || ''}`) || ['EMS-PKG', 'EMS-ACADEMY'].includes(i.code);
+
+/* ---------------- automatic website text (Workers AI, with a template fallback) ---------------- */
+// Words that break Google Ads / health-advertising rules or promise outcomes: never published.
+const BANNED = /\b(glutathione|cures?|cured|guarantee[sd]?|permanent(ly)?|100\s?%|miracle|magic|no side[ -]?effects?|risk[ -]?free|painless|instant(ly)?|steroids?|botox|best in (town|kerala|india|trivandrum)|number one|no\.? ?1|doctor recommended|clinically proven|fda)\b/i;
+const tidy = t => String(t || '').replace(/\s+/g, ' ').trim();
+function safeText(t, max) {
+  const parts = tidy(t).split(/(?<=[.!?])\s+/).filter(x => x && !BANNED.test(x) && !/₹|rs\.?\s?\d|\d+\s?(rupees|inr)/i.test(x));
+  let out = '';
+  for (const x of parts) { if ((out + ' ' + x).trim().length > max) break; out = (out + ' ' + x).trim(); }
+  return out;
+}
+function titleCase(n) {
+  const small = new Set(['and', 'or', 'of', 'for', 'with', 'in', 'on', 'the', 'a', 'to', 'ml', 'g', 'mg', 'kg']);
+  return tidy(String(n || '').replace(/\((?:[A-Z]{2,}-)[^)]*\)/g, '').replace(/[_|]+/g, ' ')).split(' ').map((w, k) => {
+    if (/^[A-Z0-9]{2,}$/.test(w) && w.length <= 5) return w;            // keep PRP, IV, LHR, SPF50
+    if (/^\d/.test(w)) return w.toLowerCase();
+    if (/[a-z][A-Z]/.test(w)) return w;                                   // brand capitals: HydraFacial, iPhone
+    const l = w.toLowerCase(); return k && small.has(l) ? l : l.charAt(0).toUpperCase() + l.slice(1);
+  }).join(' ').slice(0, 90);
+}
+export function templateText(i, hint) {
+  const name = titleCase(i.web_title || i.name), cat = CATS.includes(i.web_cat) && i.web_cat !== 'Other' ? i.web_cat : defaultCat(i), h = safeText(hint, 140);
+  const extra = h ? ` ${h.replace(/\.?$/, '.')}` : '';
+  const D = {
+    'Health checks': `${name} at Hasta Wellness Clinic, Kazhakkoottam.${extra} Pay online, then visit at a time that suits you. Our team explains the preparation and goes through your report with you.`,
+    'Treatment packages': `${name}, planned and delivered by our clinical team at Hasta Wellness Clinic, Kazhakkoottam.${extra} Pay online and we will call you to schedule your sessions, starting with a consultation.`,
+    'Treatments': `${name} at Hasta Wellness Clinic, Kazhakkoottam, carried out by our qualified team.${extra} Pay online and we will call you to fix a convenient time. A short consultation comes first to make sure it suits you.`,
+  };
+  const desc = D[cat] || `${name}, chosen by our clinicians at Hasta Wellness Clinic.${extra} Pay online and collect it from the clinic in Kazhakkoottam, or ask us for advice on how to use it.`;
+  return { title: name, desc: safeText(desc, 300), section: cat, by: 'template' };
+}
+const SYS = `You write short, honest product and service listings for the online shop of Hasta Wellness Clinic (HASWEL CARE Pvt Ltd), a dental, skin, hair and wellness clinic in Kazhakkoottam, Trivandrum, Kerala, near Technopark.
+Rules:
+- Plain, warm, professional Indian English. No emojis, no hashtags, no exclamation marks, no ALL CAPS.
+- Never promise results. Never use: cure, guaranteed, permanent, 100%, miracle, instant, painless, no side effects, risk-free, best in, clinically proven.
+- Never mention prices, discounts, offers, drug names or brand names of injectables. Never mention EMS.
+- For services: say it is done by the clinic's qualified team, that a consultation comes first, and that the clinic will call to fix a time after online payment.
+- For products: say what it is and who it suits, and that it is collected from the clinic.
+- title: a clear customer-facing name, max 70 characters, Title Case, no codes.
+- desc: 2 or 3 sentences, 180-290 characters.
+- section: exactly one of: ${CATS.join(', ')}.
+Return only JSON: {"title": "...", "desc": "...", "section": "..."}`;
+async function aiText(env, i, hint) {
+  if (!env.AI) return null;
+  const facts = { item_name: i.name, type: i.kind === 'product' ? 'product (physical item)' : 'service / treatment', department: i.dept_name || '', category: i.category || '', staff_notes: tidy(hint).slice(0, 300) };
+  try {
+    const run = env.AI.run('@cf/meta/llama-3.3-70b-instruct-fp8-fast', { messages: [{ role: 'system', content: SYS }, { role: 'user', content: JSON.stringify(facts) }], max_tokens: 350, temperature: 0.4 });
+    const r = await Promise.race([run, new Promise((_, no) => setTimeout(() => no(new Error('timeout')), 20000))]);
+    const raw = r && r.response;
+    const o = typeof raw === 'object' && raw ? raw : JSON.parse(String(raw || '').match(/\{[\s\S]*\}/)[0]);
+    const title = safeText(String(o.title || '').replace(/["“”]/g, ''), 90).replace(/\.$/, ''), desc = safeText(o.desc, 300);
+    if (!title || desc.length < 60) return null;
+    return { title, desc, section: CATS.includes(o.section) ? o.section : defaultCat(i), by: 'ai' };
+  } catch (e) { return null; }
+}
+const writeText = async (env, i, hint) => (await aiText(env, i, hint)) || templateText(i, hint);
+async function aiFillRoute(env, b) {
+  let i;
+  if (b.item_id) { i = await env.DB.prepare(`${ITEM_SQL} WHERE i.id=?`).bind(parseInt(b.item_id, 10)).first(); if (!i) return [404, 'Item not found.']; }
+  else { const name = clean(b.name, 160); if (!name) return [400, 'Enter the item name first.'];
+    const d = b.dept_id ? await env.DB.prepare('SELECT name FROM cl_departments WHERE id=?').bind(parseInt(b.dept_id, 10)).first() : null;
+    i = { name, kind: b.kind === 'product' ? 'product' : 'service', category: clean(b.category, 80), dept_name: d ? d.name : '' }; }
+  if (isEms(i)) return [400, 'EMS is kept off the website.'];
+  return [200, null, await writeText(env, i, b.hint)];
+}
+// Put many items online (writing missing text automatically) or take them offline.
+async function bulkItems(env, me, b, H) {
+  const ids = [...new Set((Array.isArray(b.ids) ? b.ids : []).map(x => parseInt(x, 10)).filter(Boolean))].slice(0, 30);
+  if (!ids.length) return [400, 'Choose at least one item.'];
+  const on = !!b.online, rewrite = !!b.rewrite;
+  const { results } = await env.DB.prepare(`${ITEM_SQL} WHERE i.id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all();
+  const done = [], skipped = [];
+  const todo = (results || []).filter(i => { const why = !i.active || !i.sellable ? 'not billable' : isPharmacy(i) ? 'medicine' : isEms(i) ? 'EMS' : !(i.price > 0) ? 'no price' : null; if (why && on) skipped.push(`${i.name} (${why})`); return !why || !on; });
+  for (let k = 0; k < todo.length; k += 5) {
+    await Promise.all(todo.slice(k, k + 5).map(async i => {
+      if (!on) { await env.DB.prepare('UPDATE cl_items SET web_sell=0 WHERE id=?').bind(i.id).run(); done.push({ id: i.id }); return; }
+      const need = rewrite || !i.web_desc || !i.web_title;
+      const t = need ? await writeText(env, i, '') : null;
+      await env.DB.prepare('UPDATE cl_items SET web_sell=1, web_title=?, web_desc=?, web_cat=?, web_ai=? WHERE id=?')
+        .bind(t ? t.title : i.web_title, t ? t.desc : i.web_desc, t ? t.section : (i.web_cat || defaultCat(i)), t ? 1 : i.web_ai || 0, i.id).run();
+      done.push({ id: i.id, by: t ? t.by : 'kept' });
+    }));
+  }
+  await H.audit(env, me, on ? 'shop.bulk_on' : 'shop.bulk_off', 'item', null, `${done.length} items${skipped.length ? `, skipped ${skipped.length}` : ''}`);
+  return [200, null, { done: done.length, ai: done.filter(x => x.by === 'ai').length, template: done.filter(x => x.by === 'template').length, skipped }];
+}
+// Add a brand-new item to the price list and the shop in one step. Price is entered incl. GST, as customers see it.
+async function newWebItem(env, me, b, H) {
+  const gst = Number(b.gst_rate), incl = Number(b.price_incl);
+  if (!(incl > 0 && incl <= MAX_TOTAL)) return [400, 'Enter the price the customer pays (incl. GST).'];
+  const [f, err] = itemFields({ name: b.name, dept_id: b.dept_id, category: b.category, kind: b.kind === 'product' ? 'product' : 'service', price: r2(incl / (1 + (gst || 0) / 100)), gst_rate: gst, hsn_sac: b.hsn_sac, unit: b.kind === 'product' ? 'pcs' : null, notes: 'Added from Online shop' });
+  if (err) return [400, err];
+  if (isEms(f)) return [400, 'EMS is kept off the website. Add EMS packages from the EMS app.'];
+  const dupe = await env.DB.prepare('SELECT id FROM cl_items WHERE lower(name)=lower(?) AND active=1').bind(f.name).first();
+  if (dupe) return [409, 'An item with this name is already in the price list. Find it in the list and click "Sell online".', { id: dupe.id }];
+  const ins = await env.DB.prepare(`INSERT INTO cl_items (name, dept_id, category, kind, price, gst_rate, hsn_sac, active, notes, sellable, unit, track_stock, web_sell, web_title, web_desc, web_cat, web_ai)
+    VALUES (?,?,?,?,?,?,?,1,?,1,?,?,?,?,?,?,?)`).bind(f.name, f.dept_id, f.category, f.kind, f.price, f.gst_rate, f.hsn_sac, f.notes, f.unit, f.kind === 'product' && b.track_stock ? 1 : 0,
+      b.web_sell === false ? 0 : 1, nz(clean(b.web_title, 90)), nz(clean(b.web_desc, 300)), CATS.includes(b.web_cat) ? b.web_cat : defaultCat({ ...f, dept_name: '' }), b.web_ai ? 1 : 0).run();
+  const id = ins.meta.last_row_id;
+  await H.audit(env, me, 'item.add', 'item', id, `${f.name} ₹${incl} incl. GST ${f.gst_rate}% (online shop)`);
+  return [200, null, { id, list: listIncl(f) }];
 }
 async function saveWebItem(env, me, id, b, H) {
   const i = await env.DB.prepare(`${ITEM_SQL} WHERE i.id=?`).bind(id).first();
   if (!i || !i.active || !i.sellable) return [400, 'Choose an active, billable item.'];
   if (isPharmacy(i)) return [400, 'Medicines cannot be sold online.'];
+  if (b.web_sell && isEms(i)) return [400, 'EMS is kept off the website.'];
   const list = listIncl(i);
   let wp = b.web_price === '' || b.web_price == null ? null : r2(b.web_price);
   if (wp != null && !(wp > 0)) return [400, 'Enter a valid online price.'];
   if (wp != null && wp > list) return [400, `The online price can't be above the list price (₹${list} incl. GST).`];
   if (wp === list) wp = null;
   const cat = CATS.includes(b.web_cat) ? b.web_cat : defaultCat(i);
-  await env.DB.prepare('UPDATE cl_items SET web_sell=?, web_price=?, web_title=?, web_desc=?, web_cat=?, web_order=? WHERE id=?')
-    .bind(b.web_sell ? 1 : 0, wp, nz(clean(b.web_title, 90)), nz(clean(b.web_desc, 300)), cat, parseInt(b.web_order, 10) || 0, id).run();
+  await env.DB.prepare('UPDATE cl_items SET web_sell=?, web_price=?, web_title=?, web_desc=?, web_cat=?, web_order=?, web_ai=? WHERE id=?')
+    .bind(b.web_sell ? 1 : 0, wp, nz(clean(b.web_title, 90)), nz(clean(b.web_desc, 300)), cat, parseInt(b.web_order, 10) || 0, 0, id).run();
   await H.audit(env, me, 'shop.item', 'item', id, `${i.name}: ${b.web_sell ? 'online' : 'off'} ₹${wp ?? list}`);
   return [200, null, { price: wp ?? list }];
 }

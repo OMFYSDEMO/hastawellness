@@ -16,7 +16,7 @@
 import { PDFDocument, StandardFonts, rgb } from './vendor/pdf-lib.esm.min.js';
 import { json, sameOrigin, clean, nz, h, normalisePhone, sha256 } from './util.js';
 import { verifySecret, hashSecret, handleEms } from './ems.js';
-import { shopAdminRoute } from './shop.js';
+import { shopAdminRoute, shopImage } from './shop.js';
 import { companyRoute, canCompanyDocs } from './codocs.js';
 import { stockRoute, stockOutForInvoice, stockBackForInvoice, stockAlertStmts, stockAlertsFrom } from './stock.js';
 import { careRoute, uploadPhoto, recallStmt } from './care.js';
@@ -94,6 +94,8 @@ const canAuthorise = (u, s) => { const ids = approverIds(s); return ids.length ?
 export async function handleClinic(request, env, url, ctx, base, serveAsset) {
   const path = url.pathname.slice(base.length) || '/';
   if (path === '/robots.txt') return new Response('User-agent: *\nDisallow: /\n', { headers: { 'content-type': 'text/plain' } });
+  // Online-shop photos, so the clinic app can show them under its own address (its CSP allows only 'self').
+  if (path.startsWith('/shop-img/') && request.method === 'GET') return shopImage(env, path.slice(10));
   if (/^\/(clinic|ems|fonts|img)\/[\w.\-/]+\.\w+$/.test(path) || /^\/(favicon\.ico|apple-touch-icon\.png)$/.test(path)) {
     const res = await serveAsset(request, env, new URL(path, url));
     const headers = new Headers(res.headers);
@@ -127,9 +129,9 @@ function shell(base) {
 <link rel="icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=11">
-<link rel="modulepreload" href="/clinic/app.js?v=51"><link rel="modulepreload" href="/ems/core.js?v=15">
+<link rel="modulepreload" href="/clinic/app.js?v=52"><link rel="modulepreload" href="/ems/core.js?v=15">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/clinic/app.js?v=51"></script></body></html>`;
+<script type="module" src="/clinic/app.js?v=52"></script></body></html>`;
 }
 
 // Attendance screen for the clinic desktop: shows the rotating clock-in QR code.
