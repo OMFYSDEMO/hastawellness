@@ -102,7 +102,7 @@ function checks(i) {
     ['Photo', !!i.web_image],
     ['Description', (i.web_desc || '').length >= 60],
     ['Checked by staff', !i.web_ai],
-    ...(i.kind === 'product' && i.track_stock ? [['In stock', i.on_hand > 0]] : []),
+    ...(i.kind === 'product' && i.track_stock ? [['In stock', i.on_hand - (i.reserved || 0) >= 1]] : []),
   ];
 }
 const needsWork = i => i.web_sell && checks(i).some(c => !c[1]);
@@ -125,7 +125,7 @@ async function viewItems(el, q, ctx) {
     el.querySelector('[data-list]').innerHTML = list.length ? list.map(i => `<div class="row sh-row">
       <input type="checkbox" data-p="${i.id}" ${picked.has(i.id) ? 'checked' : ''} ${i.ems ? 'disabled' : ''} aria-label="Select ${esc(i.name)}">${thumb(i)}
       <div class="grow" style="min-width:200px"><b>${esc(i.web_title || i.name)}</b> ${i.web_sell ? '<span class="pill" style="background:var(--good-soft,#e5f3ea);color:var(--good,#287a47)">Online</span>' : ''}${i.ems ? ' <span class="pill" style="background:#fdeaea;color:#a33">EMS — keep off the website</span>' : ''}
-        <span class="small muted" style="display:block">${esc(i.dept || '')}${i.category ? ' · ' + esc(i.category) : ''} · ${esc(i.web_cat)}${i.kind === 'product' && i.track_stock ? ` · ${i.on_hand} in stock` : ''}${i.sold90 ? ` · ${i.sold90} sold in 90 days` : ''}</span>${missChips(i)}</div>
+        <span class="small muted" style="display:block">${esc(i.dept || '')}${i.category ? ' · ' + esc(i.category) : ''} · ${esc(i.web_cat)}${i.kind === 'product' && i.track_stock ? ` · ${i.on_hand} in stock${i.reserved ? ` (${i.reserved} held for online orders)` : ''}` : ''}${i.sold90 ? ` · ${i.sold90} sold in 90 days` : ''}</span>${missChips(i)}</div>
       <div style="text-align:right"><b>${inr(i.price)}</b>${i.price < i.list ? `<div class="small muted"><s>${inr(i.list)}</s></div>` : '<div class="small muted">incl. GST</div>'}</div>
       <button class="btn sm ${i.web_sell ? 'ghost' : ''}" data-e="${i.id}" ${i.ems ? 'disabled' : ''}>${icon(i.web_sell ? 'pencil' : 'sparkles', 15)}${i.web_sell ? 'Edit' : 'Sell online'}</button></div>`).join('')
       : emptyState('package', view === 'work' ? 'Every online listing is complete.' : view === 'online' ? 'Nothing is sold online yet. Pick items from "Not online" or use the suggestions above.' : 'No items match.');

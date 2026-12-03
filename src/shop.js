@@ -41,17 +41,20 @@ export function defaultCat(i) {
 export const listIncl = i => r2(Math.round(i.price * (1 + (i.kind === 'passthrough' ? 0 : i.gst_rate) / 100)));
 export const priceOf = i => (i.web_price > 0 ? r2(i.web_price) : listIncl(i));
 const ONHAND = '(SELECT COALESCE(SUM(qty),0) FROM cl_stock_moves m WHERE m.item_id=i.id)';
+// Held for online orders: paid but not yet billed (billing takes it out of stock), or checkout started in the last 30 minutes.
+const RESERVED = `(SELECT COALESCE(SUM(w.qty),0) FROM web_order_items w JOIN web_orders o ON o.id=w.order_id WHERE w.item_id=i.id AND o.invoice_id IS NULL
+  AND (o.status IN ('paid','ready','done') OR (o.status='pending' AND o.created_at > strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 minutes'))))`;
 const ITEM_SQL = `SELECT i.id, i.code, i.name, i.kind, i.price, i.gst_rate, i.category, i.track_stock, i.web_sell, i.web_price, i.web_title, i.web_desc, i.web_cat, i.web_image, i.web_order, i.web_ai, i.active, i.sellable, i.dept_id,
-  d.name dept_name, ${ONHAND} on_hand FROM cl_items i LEFT JOIN cl_departments d ON d.id=i.dept_id`;
+  d.name dept_name, ${ONHAND} on_hand, ${RESERVED} reserved FROM cl_items i LEFT JOIN cl_departments d ON d.id=i.dept_id`;
 
 async function liveItems(env) {
   const { results } = await env.DB.prepare(`${ITEM_SQL} WHERE i.web_sell=1 AND i.active=1 AND i.sellable=1 ORDER BY i.web_order, i.name`).all();
   return (results || []).filter(i => !isPharmacy(i) && i.price > 0).map(publicItem);
 }
 function publicItem(i) {
-  const out = i.kind === 'product' && i.track_stock && i.on_hand <= 0;
+  const avail = (i.on_hand || 0) - (i.reserved || 0), out = i.kind === 'product' && i.track_stock && avail < 1;
   return { id: i.id, title: i.web_title || i.name, desc: i.web_desc || '', cat: CATS.includes(i.web_cat) ? i.web_cat : defaultCat(i), kind: i.kind === 'product' ? 'product' : 'service',
-    price: priceOf(i), list: listIncl(i), image: i.web_image ? `/shop-img/${i.web_image}` : null, out, max: i.kind === 'product' && i.track_stock ? Math.max(0, Math.min(MAX_QTY, Math.floor(i.on_hand))) : MAX_QTY };
+    price: priceOf(i), list: listIncl(i), image: i.web_image ? `/shop-img/${i.web_image}` : null, out, max: i.kind === 'product' && i.track_stock ? Math.max(0, Math.min(MAX_QTY, Math.floor(avail))) : MAX_QTY };
 }
 
 /* ---------------- Razorpay ---------------- */
@@ -405,7 +408,7 @@ async function adminItems(env) {
   const sold = new Map((sales || []).map(x => [x.item_id, x]));
   return (results || []).filter(i => !isPharmacy(i) && !['EMS-PKG', 'EMS-ACADEMY'].includes(i.code)).map(i => ({ id: i.id, code: i.code, name: i.name, kind: i.kind, dept: i.dept_name, category: i.category,
     web_sell: i.web_sell, web_price: i.web_price, web_title: i.web_title, web_desc: i.web_desc, web_cat: i.web_cat || defaultCat(i), web_image: i.web_image, web_order: i.web_order, web_ai: i.web_ai,
-    list: listIncl(i), price: priceOf(i), track_stock: i.track_stock, on_hand: Math.round((i.on_hand || 0) * 100) / 100, ems: isEms(i),
+    list: listIncl(i), price: priceOf(i), track_stock: i.track_stock, on_hand: Math.round((i.on_hand || 0) * 100) / 100, reserved: i.reserved || 0, ems: isEms(i),
     sold90: sold.has(i.id) ? Math.round(sold.get(i.id).q) : 0, buyers90: sold.has(i.id) ? sold.get(i.id).pts : 0 }));
 }
 const isEms = i => /\bems\b/i.test(`${i.name} ${i.category || ''}`) || ['EMS-PKG', 'EMS-ACADEMY'].includes(i.code);
