@@ -95,6 +95,12 @@ const CSS = `<style>
 .sh-drop.over{border-color:var(--teal,#34595e);background:var(--teal-soft,#eef4f4)}
 .sh-ai{display:flex;gap:8px;align-items:flex-end;background:#f6f3ff;border:1px solid #e3dcfb;border-radius:12px;padding:10px}
 .sh-chips button{margin:4px 4px 0 0}
+.sh-src{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.sh-pick{margin-top:10px;border:1px solid var(--line,#e5e5e5);border-radius:12px;padding:10px;background:#fafbfb}
+.sh-tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px;margin-top:10px}
+.sh-tiles button{padding:0;border:2px solid transparent;border-radius:10px;overflow:hidden;background:#fff;cursor:pointer;aspect-ratio:1}
+.sh-tiles button:hover,.sh-tiles button:focus{border-color:var(--teal,#34595e)}
+.sh-tiles img{width:100%;height:100%;object-fit:contain;display:block}
 </style>`;
 // What a listing still needs before it looks right on the website.
 function checks(i) {
@@ -195,7 +201,9 @@ function editorHTML(i, D, extraTop = '') {
     <div class="sh-chips small">Quick price: ${disc.map(([p, v]) => `<button type="button" class="btn sm ghost" data-pr="${p ? v : ''}">${p ? `${p}% off · ${inr(v)}` : `List ${inr(v)}`}</button>`).join('')}<div class="muted" data-dwarn></div></div>` : ''}
     <div><b style="font-size:13px">Photo</b><div class="sh-drop" data-drop tabindex="0">${icon('camera', 18)}<br>Drop a photo here, click to choose, or paste (Ctrl+V)<br><span class="muted">Any phone photo works: it is cropped square and made small automatically</span></div>
       <label class="small" style="display:flex;gap:6px;align-items:center;margin-top:6px"><input type="checkbox" data-fit> Show the whole photo (no crop, white background)</label>
-      <input type="file" accept="image/*" data-img hidden></div>
+      <input type="file" accept="image/*" data-img hidden>
+      <div class="sh-src"><button type="button" class="btn sm ghost" data-src="link">${icon('link', 14)}From a web link</button><button type="button" class="btn sm ghost" data-src="search">${icon('search', 14)}Search the web</button><button type="button" class="btn sm ghost" data-src="gen">${icon('sparkles', 14)}Create with AI</button></div>
+      <div class="sh-pick" data-pick hidden></div></div>
     <div data-chk class="small"></div></form>
     <div class="sh-pv"><div class="im" data-pim style="${i.web_image ? `background-image:url('${BASE}/shop-img/${esc(i.web_image)}')` : ''}">${i.web_image ? '' : 'No photo yet'}</div>
       <div class="bd"><div class="sec" data-psec></div><h4 data-pt></h4><p data-pd></p><b data-pp></b> <span class="small muted" data-pl></span>
@@ -246,6 +254,45 @@ function wireEditor(el, i, D) {
   drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); take(e.dataTransfer.files[0]); };
   const paste = e => { if (!document.body.contains(drop)) return document.removeEventListener('paste', paste); const it = [...(e.clipboardData || {}).items || []].find(x => x.type.startsWith('image/')); if (it) { e.preventDefault(); take(it.getAsFile()); } };
   document.addEventListener('paste', paste);
+  // Photo sources: a web page or image address, a web image search, or an AI picture (services only).
+  const pick = el.querySelector('[data-pick]'), genBtn = el.querySelector('[data-src="gen"]');
+  const kindNow = () => i.kind || (f.kind ? f.kind.value : 'service');
+  const syncGen = () => { genBtn.hidden = kindNow() === 'product'; if (genBtn.hidden && pick.dataset.mode === 'gen') pick.hidden = true; };
+  if (f.kind) f.kind.addEventListener('change', syncGen); syncGen();
+  const nameNow = () => (f.web_title.value || (f.name ? f.name.value : '') || i.name || '').trim();
+  const prox = u => `${BASE}/api/clinic/shop/photo/proxy?u=${encodeURIComponent(u)}`;
+  const NOTE = '<div class="small muted" style="margin-top:6px">Use the brand\'s own product photo or your supplier\'s. Don\'t use other clinics\' or shops\' own photography or pictures of people.</div>';
+  const tiles = imgs => `<div class="sh-tiles">${imgs.map((x, k) => `<button type="button" data-t="${k}" title="${esc(x.site || '')}"><img src="${prox(x.thumb || x.img)}" alt="" loading="lazy"></button>`).join('')}</div><div class="small muted" style="margin-top:6px">Click a picture to use it.</div>`;
+  const useWeb = (x, b) => busy(b, async () => {
+    const r = await fetch(prox(x.img), { credentials: 'same-origin' }).catch(() => null);
+    let blob = r && r.ok ? await r.blob() : null;
+    if ((!blob || !blob.size) && x.thumb) { const r2 = await fetch(prox(x.thumb), { credentials: 'same-origin' }).catch(() => null); blob = r2 && r2.ok ? await r2.blob() : null; }
+    if (!blob || !blob.size) throw new Error('That picture could not be downloaded. Try another one.');
+    st.source = x.page || x.img; await take(new File([blob], 'web.jpg', { type: blob.type || 'image/jpeg' }));
+    pick.querySelector('[data-got]').innerHTML = `${icon('check', 14)} Using a picture from ${esc(x.site || 'the web')}.`;
+  }, true).catch(e => toast(e.message, true));
+  const show = (imgs) => { const box = pick.querySelector('[data-res]'); box.innerHTML = tiles(imgs) + '<div class="small" data-got style="margin-top:6px"></div>'; box.querySelectorAll('[data-t]').forEach(b => { b.onclick = () => useWeb(imgs[+b.dataset.t], b); const im = b.querySelector('img'); im.addEventListener('error', () => b.remove()); im.addEventListener('load', () => { if (im.naturalWidth < 120) b.remove(); }); }); };
+  el.querySelectorAll('[data-src]').forEach(b => b.onclick = () => {
+    const mode = b.dataset.src;
+    if (!pick.hidden && pick.dataset.mode === mode) { pick.hidden = true; return; }
+    pick.hidden = false; pick.dataset.mode = mode;
+    if (mode === 'link') pick.innerHTML = `<div style="display:flex;gap:6px"><input class="in" data-u placeholder="Paste the product page or image address (https://…)"><button type="button" class="btn sm" data-go>Find photos</button></div>${NOTE}<div data-res></div>`;
+    if (mode === 'search') pick.innerHTML = `<div style="display:flex;gap:6px"><input class="in" data-u value="${esc(nameNow())}" placeholder="Brand and product name"><button type="button" class="btn sm" data-go>Search</button></div>${NOTE}<div data-res></div>`;
+    if (mode === 'gen') pick.innerHTML = `<div style="display:flex;gap:6px"><input class="in" data-u placeholder="Optional: the look you want, e.g. 'facial treatment bed, towels, plants'"><button type="button" class="btn sm" data-go>${icon('sparkles', 14)}Create</button></div><div class="small muted" style="margin-top:6px">For services only. Takes about 10 seconds; no people, text or logos are drawn. Click again for a different picture.</div><div data-res></div>`;
+    const u = pick.querySelector('[data-u]'), go = pick.querySelector('[data-go]');
+    u.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); go.click(); } };
+    go.onclick = () => {
+      if (mode === 'gen') return busy(go, () => api('/clinic/shop/photo/generate', { method: 'POST', body: i.id ? { item_id: i.id, style: u.value } : { name: nameNow(), kind: kindNow(), style: u.value } }), true)
+        .then(async r => { const bin = atob(r.data.split(',')[1]), arr = new Uint8Array(bin.length); for (let k = 0; k < bin.length; k++) arr[k] = bin.charCodeAt(k);
+          st.source = 'AI picture'; await take(new File([arr], 'ai.jpg', { type: 'image/jpeg' }));
+          pick.querySelector('[data-res]').innerHTML = `<div class="small" style="margin-top:8px">${icon('check', 14)} AI picture added to the preview. Click Create again for another.</div>`; })
+        .catch(e => toast(e.message, true));
+      const body = mode === 'link' ? { url: u.value } : { q: u.value };
+      busy(go, () => api(`/clinic/shop/photo/${mode}`, { method: 'POST', body }), true).then(r => show(r.images))
+        .catch(e => { pick.querySelector('[data-res]').innerHTML = `<div class="small" style="margin-top:8px;color:#8a5a00">${esc(e.message)}${e.data && e.data.setup ? '<br>Setup (admin, about 5 minutes): create a free account at api-dashboard.search.brave.com, make an API key on the Search plan, then in Cloudflare open Workers → hasta-wellness-clinic → Settings → Variables and Secrets and add a secret named <b>BRAVE_SEARCH_KEY</b> with that key.' : ''}</div>`; });
+    };
+    if (mode === 'search' && u.value.length > 2) go.click(); else u.focus();
+  });
   pv();
   return { f, st, cleanup: () => document.removeEventListener('paste', paste) };
 }

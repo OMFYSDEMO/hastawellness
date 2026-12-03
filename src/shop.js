@@ -299,6 +299,10 @@ export async function shopAdminRoute(request, env, me, p, m, b, q, H) {
   if ((r = p.match(/^\/shop\/orders\/(\d+)\/refund$/)) && m === 'POST') { if (!canManage(me)) return deny(); return done(await refundOrder(env, me, +r[1], b, H)); }
   if (p === '/shop/items' && m === 'GET') return api({ ok: true, items: await adminItems(env), cats: CATS, ai: !!env.AI, admin: !!me.admin, depts: ((await env.DB.prepare('SELECT id, name FROM cl_departments ORDER BY id').all()).results || []).filter(d => !/pharmacy/i.test(d.name)) });
   if ((r = p.match(/^\/shop\/items\/(\d+)$/)) && m === 'PUT') { if (!canManage(me)) return deny(); return done(await saveWebItem(env, me, +r[1], b, H)); }
+  if (p === '/shop/photo/link' && m === 'POST') { if (!canManage(me)) return deny(); return done(await photosFromLink(b.url)); }
+  if (p === '/shop/photo/search' && m === 'POST') { if (!canManage(me)) return deny(); return done(await photoSearch(env, b)); }
+  if (p === '/shop/photo/generate' && m === 'POST') { if (!canManage(me)) return deny(); return done(await photoGenerate(env, b)); }
+  if (p === '/shop/photo/proxy' && m === 'GET') { if (!canManage(me)) return deny(); return photoProxy(q('u')); }
   if (p === '/shop/ai-fill' && m === 'POST') { if (!canManage(me)) return deny(); return done(await aiFillRoute(env, b)); }
   if (p === '/shop/items/bulk' && m === 'POST') { if (!canManage(me)) return deny(); return done(await bulkItems(env, me, b, H)); }
   if (p === '/shop/new' && m === 'POST') { if (!me.admin) return api({ ok: false, error: 'Only admins can add new items to the price list. Ask Clinic admin or Dr Sooraj.' }, 403); return done(await newWebItem(env, me, b, H)); }
@@ -543,4 +547,89 @@ async function saveImage(env, me, id, b, H) {
   if (old && old.web_image) await env.CVS.delete(old.web_image).catch(() => {});
   await H.audit(env, me, 'shop.image', 'item', id, key);
   return [200, null, { web_image: key }];
+}
+
+/* ---------------- product photos: from a web link, web image search, or AI-created (services only) ---------------- */
+const UA = 'Mozilla/5.0 (compatible; HastaWellnessShop/1.0; +https://hastawellnessclinic.com)';
+// Public http(s) addresses only: no local, private or bare-IP hosts.
+function safeUrl(u) {
+  let x; try { x = new URL(String(u || '').trim()); } catch { return null; }
+  if (!/^https?:$/.test(x.protocol) || x.username || x.password) return null;
+  const host = x.hostname.toLowerCase();
+  if (!host.includes('.') || /^(localhost|.*\.local|.*\.internal)$/.test(host) || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) return null;
+  return x;
+}
+async function fetchCapped(url, max, accept) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 12000);
+  try {
+    const r = await fetch(url, { headers: { 'user-agent': UA, accept }, redirect: 'follow', signal: ctl.signal, cf: { cacheTtl: 3600 } });
+    if (!r.ok || !safeUrl(r.url)) return null;
+    const len = +(r.headers.get('content-length') || 0); if (len > max) return null;
+    const buf = await r.arrayBuffer(); if (buf.byteLength > max) return null;
+    return { type: (r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase(), buf, url: r.url };
+  } catch { return null; } finally { clearTimeout(t); }
+}
+export function imagesFromHtml(html, base) {
+  const out = [], add = u => { try { const x = new URL(String(u).replace(/&amp;/g, '&').trim(), base); if (/^https?:$/.test(x.protocol) && !/\.(svg|gif|ico)(\?|$)/i.test(x.pathname) && !out.includes(x.href)) out.push(x.href); } catch {} };
+  const meta = /<meta[^>]+(?:property|name)=["'](?:og:image(?::secure_url)?|twitter:image(?::src)?)["'][^>]*>/gi;
+  for (const t of html.match(meta) || []) { const c = /content=["']([^"']+)["']/i.exec(t); if (c) add(c[1]); }
+  for (const blk of html.match(/<script[^>]+application\/ld\+json[^>]*>[\s\S]*?<\/script>/gi) || []) {
+    const walk = o => { if (!o || typeof o !== 'object') return; if (Array.isArray(o)) return o.forEach(walk);
+      if (o.image) [].concat(o.image).forEach(im => add(typeof im === 'string' ? im : im && (im.url || im.contentUrl)));
+      Object.values(o).forEach(v => typeof v === 'object' && walk(v)); };
+    try { walk(JSON.parse(blk.replace(/^<script[^>]*>|<\/script>$/gi, ''))); } catch {}
+  }
+  for (const t of html.match(/<img[^>]+>/gi) || []) {
+    if (/(logo|icon|sprite|avatar|badge|payment|flag|banner)/i.test(t)) continue;
+    const src = /(?:data-zoom-image|data-large|data-src|src)=["']([^"']+)["']/i.exec(t); if (src && !src[1].startsWith('data:')) add(src[1]);
+    if (out.length >= 24) break;
+  }
+  return out.slice(0, 16);
+}
+async function photosFromLink(u) {
+  const x = safeUrl(u); if (!x) return [400, 'Paste a full web address starting with https://'];
+  const r = await fetchCapped(x.href, 4000000, 'text/html,image/*;q=0.9,*/*;q=0.5');
+  if (!r) return [400, 'That page could not be opened. Some shops block automatic visits: open the page, right-click the product photo, choose "Copy image address" and paste that instead.'];
+  if (r.type.startsWith('image/')) return [200, null, { images: [{ img: r.url, page: x.href, site: x.hostname }] }];
+  const imgs = imagesFromHtml(new TextDecoder().decode(r.buf), r.url);
+  if (!imgs.length) return [400, 'No product photos were found on that page. Try "Copy image address" on the photo itself.'];
+  return [200, null, { images: imgs.map(img => ({ img, page: x.href, site: x.hostname })) }];
+}
+async function photoProxy(u) {
+  const x = safeUrl(u); if (!x) return new Response('Bad address', { status: 400 });
+  const r = await fetchCapped(x.href, 6000000, 'image/*');
+  if (!r || !/^image\/(jpeg|jpg|png|webp|avif)$/.test(r.type)) return new Response('Not an image', { status: 415 });
+  return new Response(r.buf, { headers: { 'content-type': r.type, 'cache-control': 'private, max-age=3600', 'x-content-type-options': 'nosniff' } });
+}
+// Web image search (Brave Search API). Needs the Cloudflare secret BRAVE_SEARCH_KEY; free monthly credits cover normal use.
+async function photoSearch(env, b) {
+  const q = clean(b.q, 120); if (q.length < 3) return [400, 'Type what to search for.'];
+  if (!env.BRAVE_SEARCH_KEY) return [400, 'Web image search is not switched on yet. Use "From a web link", or ask the admin to add the Brave Search key in Cloudflare.', { setup: true }];
+  try {
+    const r = await fetch(`https://api.search.brave.com/res/v1/images/search?q=${encodeURIComponent(q)}&count=20&safesearch=strict&country=IN`, { headers: { accept: 'application/json', 'X-Subscription-Token': env.BRAVE_SEARCH_KEY } });
+    if (!r.ok) return [400, r.status === 401 || r.status === 403 ? 'The Brave Search key in Cloudflare was refused.' : r.status === 429 ? 'Image search limit reached for now. Try again later.' : 'Image search is not available right now.'];
+    const d = await r.json();
+    const images = (d.results || []).map(x => ({ img: x.properties && x.properties.url, thumb: x.thumbnail && x.thumbnail.src, page: x.url, site: x.meta_url && x.meta_url.hostname || (safeUrl(x.url) || {}).hostname || '', title: x.title || '' }))
+      .filter(x => x.img && safeUrl(x.img)).slice(0, 16);
+    return images.length ? [200, null, { images }] : [400, 'No pictures found. Try the brand and product name, e.g. "Bioderma Sensibio H2O 250 ml".'];
+  } catch { return [400, 'Image search is not available right now.']; }
+}
+// AI-created picture for services and packages only: a product photo must show the real product.
+async function photoGenerate(env, b) {
+  if (!env.AI) return [400, 'AI pictures are not available.'];
+  let i = null;
+  if (b.item_id) i = await env.DB.prepare(`${ITEM_SQL} WHERE i.id=?`).bind(parseInt(b.item_id, 10)).first();
+  const name = clean(i ? i.web_title || i.name : b.name, 120), kind = i ? i.kind : b.kind;
+  if (!name) return [400, 'Enter the item name first.'];
+  if (kind === 'product') return [400, 'For products use a real photo of the actual product, so customers get what they see.'];
+  if (isEms({ name })) return [400, 'EMS is kept off the website.'];
+  const style = clean(b.style, 200);
+  const prompt = `Professional, calm editorial photograph for a premium wellness and aesthetics clinic website, representing: ${name}. ${style ? style + '. ' : ''}`
+    + 'Clean modern treatment room or tasteful close-up of tools and textures, soft natural light, teal and warm white colour palette, shallow depth of field, square composition. '
+    + 'No text, no letters, no logos, no watermarks, no faces, no before-and-after, no needles in skin, no blood, nothing medical-looking or alarming.';
+  try {
+    const r = await env.AI.run('@cf/black-forest-labs/flux-1-schnell', { prompt, steps: 8, seed: Math.floor(Math.random() * 1e9) });
+    if (!r || !r.image) return [400, 'The AI could not make a picture. Try again.'];
+    return [200, null, { data: `data:image/jpeg;base64,${r.image}` }];
+  } catch (e) { return [400, 'The AI could not make a picture right now. Try again in a minute.']; }
 }
