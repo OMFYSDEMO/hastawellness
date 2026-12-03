@@ -54,7 +54,7 @@ export const EMS_ITEM = 'EMS-PKG';
 export const ACADEMY_ITEM = 'EMS-ACADEMY';
 // Items billed only by the platform itself (EMS app packages, Academy course fees): label, price and discount locked.
 const LOCKED = [EMS_ITEM, ACADEMY_ITEM];
-export const MODES = { cash: 'Cash', upi: 'UPI', card: 'Card (POS)', bank: 'Bank transfer', finance: 'Healthcare finance', online: 'Online (Razorpay)' };
+export const MODES = { cash: 'Cash', upi: 'UPI', card: 'Card (POS)', bank: 'Bank transfer', finance: 'Healthcare finance', online: 'Online (Razorpay → IDFC Bank)' };
 export const APPT_STATUS = ['booked', 'arrived', 'in_treatment', 'completed', 'no_show', 'cancelled'];
 const HOURS = { 0: ['10:00', '16:00'], 1: ['10:00', '20:30'], 2: ['10:00', '20:30'], 3: ['10:00', '20:30'], 4: ['10:00', '20:30'], 5: ['10:00', '20:30'], 6: ['10:00', '20:30'] };
 const DEFAULT_DEPTS = [['Dental', '#2f6f8f'], ['Skin & Aesthetics', '#b0607a'], ['Hair', '#8a6a2f'], ['Wellness', '#34595e'], ['Body Contouring', '#6b4a8f'], ['General / Clinic', '#5e6d6c']];
