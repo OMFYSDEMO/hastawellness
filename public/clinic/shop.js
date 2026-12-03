@@ -66,7 +66,7 @@ async function orderModal(id, ctx) {
 
 function refundModal(o, after) {
   modal({ title: `Refund ${o.order_no}`, body: `<p>The money goes back to the customer's original payment method through Razorpay, usually within 5–7 working days. This cannot be undone.</p>
-    <form data-f class="stack">${field('Amount (₹)', inp('amount', o.total, `type="number" step="0.01" min="1" max="${o.total}"`), `paid ${inr(o.total)}`)}${field('Reason', inp('reason', '', 'maxlength="120" placeholder="e.g. treatment not suitable after consultation"'))}</form>`,
+    <form data-f class="stack">${field('Amount (₹)', inp('amount', Math.round((o.total - (o.refund_amount || 0)) * 100) / 100, `type="number" step="0.01" min="1" max="${o.total - (o.refund_amount || 0)}"`), `paid ${inr(o.total)}${o.refund_amount ? ` · already refunded ${inr(o.refund_amount)}` : ''}`)}${field('Reason', inp('reason', '', 'maxlength="120" placeholder="e.g. treatment not suitable after consultation"'))}</form>`,
     actions: `<button class="btn ghost" data-close>Back</button><button class="btn" data-go style="background:var(--alert);border-color:var(--alert)">Refund now</button>`,
     onMount(el, close) {
       const g = el.querySelector('[data-go]');
@@ -131,6 +131,7 @@ async function viewSetup(el) {
   const row = (ok, t, d) => `<div class="row"><span style="color:var(--${ok ? 'good' : 'alert'})">${icon(ok ? 'check-circle' : 'alert-triangle', 20)}</span><div class="grow"><b>${t}</b><span class="small muted" style="display:block">${d}</span></div></div>`;
   el.innerHTML = `<section class="panel flush"><div class="rows">
     ${row(c.keys, c.keys ? `Razorpay keys added · ${c.mode === 'live' ? 'LIVE' : 'TEST'} mode` : 'Razorpay keys not added', c.keys ? (c.mode === 'live' ? 'Real payments are being accepted.' : 'Test payments only. Add the live keys when Razorpay approves hastawellnessclinic.com.') : 'Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET as secrets in Cloudflare (Workers → hasta-wellness-clinic → Settings → Variables and Secrets).')}
+    ${row(!!c.last_webhook, c.last_webhook ? `Last Razorpay webhook received ${esc(when(c.last_webhook.at))} (${esc(c.last_webhook.event)})` : 'No Razorpay webhook received yet', c.last_webhook ? 'Razorpay is reaching the website. Payments are confirmed even if the customer closes the page.' : 'After the next payment or refund this should show the time. If it stays empty, check the webhook URL and secret in Razorpay → Webhooks.')}
     ${row(c.webhook, c.webhook ? 'Webhook secret added' : 'Webhook not set up', `In Razorpay: Account & Settings → Webhooks → Add. URL <code>${esc(c.webhook_url)}</code>, events payment.captured, payment.failed, order.paid, refund.processed. Put the same secret in Cloudflare as RAZORPAY_WEBHOOK_SECRET.`)}
     ${row(!c.paused, c.paused ? 'Online checkout is PAUSED' : 'Online checkout is open', c.paused ? 'The shop shows items with “Call to book”; nobody can pay online. Open it again once the Hasta Wellness Razorpay account keys are in.' : 'Customers can pay online.')}
     ${row(true, 'Policy pages are live', 'Terms, refund policy, delivery policy and contact pages are on the website, as Razorpay requires.')}

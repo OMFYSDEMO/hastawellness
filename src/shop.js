@@ -185,9 +185,13 @@ async function webhook(request, env, url, ctx) {
     if (!o) return json({ ok: true, ignored: true });
     await env.DB.prepare("UPDATE web_orders SET staff_note=? WHERE id=? AND status='pending'").bind(`Payment attempt failed: ${clean(pay && pay.error_description, 120)}`, o.id).run();
   } else if (ev.event === 'refund.processed' && ref) {
-    await env.DB.prepare("UPDATE web_orders SET refund_id=?, refunded_at=COALESCE(refunded_at, strftime('%Y-%m-%dT%H:%M:%SZ','now')), refund_amount=?, status=CASE WHEN ? >= total THEN 'refunded' ELSE status END WHERE rp_payment_id=?")
-      .bind(ref.id, ref.amount / 100, ref.amount / 100, ref.payment_id).run();
+    const total = pay && pay.amount_refunded != null ? pay.amount_refunded / 100 : null;     // all refunds on the payment so far
+    await env.DB.prepare("UPDATE web_orders SET refund_id=?, refunded_at=COALESCE(refunded_at, strftime('%Y-%m-%dT%H:%M:%SZ','now')), refund_amount=MAX(COALESCE(refund_amount,0), ?), status=CASE WHEN MAX(COALESCE(refund_amount,0), ?) >= total THEN 'refunded' ELSE status END WHERE rp_payment_id=?")
+      .bind(ref.id, total ?? ref.amount / 100, total ?? ref.amount / 100, ref.payment_id).run();
   }
+  // Last webhook received, shown in the clinic app (Online shop → Payment setup) to confirm delivery.
+  await env.DB.prepare("INSERT INTO cl_settings (key, value) VALUES ('rzp_last_webhook', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    .bind(JSON.stringify({ event: ev.event, at: new Date().toISOString(), ref: (pay && pay.id) || (ref && ref.id) || orderId || null })).run().catch(() => {});
   return json({ ok: true });
 }
 
@@ -282,7 +286,7 @@ export async function shopAdminRoute(request, env, me, p, m, b, q, H) {
   if (p === '/shop/pause' && m === 'POST') { if (!canManage(me)) return deny(); const v = b.paused ? '1' : '0';
     await env.DB.prepare("INSERT INTO cl_settings (key, value) VALUES ('shop_paused', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(v).run();
     await H.audit(env, me, 'shop.pause', 'settings', null, v === '1' ? 'checkout paused' : 'checkout opened'); return api({ ok: true, paused: v === '1' }); }
-  if (p === '/shop/config' && m === 'GET') return api({ ok: true, paused: await paused(env), keys: keysOk(env), mode: keysOk(env) ? (String(env.RAZORPAY_KEY_ID).startsWith('rzp_live_') ? 'live' : 'test') : null, webhook: !!env.RAZORPAY_WEBHOOK_SECRET, webhook_url: 'https://hastawellnessclinic.com/api/razorpay/webhook' });
+  if (p === '/shop/config' && m === 'GET') return api({ ok: true, last_webhook: await env.DB.prepare("SELECT value FROM cl_settings WHERE key='rzp_last_webhook'").first().then(r => r ? JSON.parse(r.value) : null).catch(() => null), paused: await paused(env), keys: keysOk(env), mode: keysOk(env) ? (String(env.RAZORPAY_KEY_ID).startsWith('rzp_live_') ? 'live' : 'test') : null, webhook: !!env.RAZORPAY_WEBHOOK_SECRET, webhook_url: 'https://hastawellnessclinic.com/api/razorpay/webhook' });
   if (p === '/shop/orders' && m === 'GET') return api({ ok: true, ...(await listOrders(env, q('status') || 'open')) });
   if ((r = p.match(/^\/shop\/orders\/(\d+)$/)) && m === 'GET') { const d = await orderDetail(env, +r[1]); return d ? api({ ok: true, ...d }) : api({ ok: false, error: 'Not found' }, 404); }
   if ((r = p.match(/^\/shop\/orders\/(\d+)\/status$/)) && m === 'POST') return done(await setStatus(env, me, +r[1], b, H));
@@ -374,17 +378,19 @@ async function refundOrder(env, me, id, b, H) {
     const inv = await env.DB.prepare('SELECT status, invoice_no FROM cl_invoices WHERE id=?').bind(o.invoice_id).first();
     if (inv && inv.status !== 'cancelled') return [400, `Cancel bill ${inv.invoice_no || ''} first (Billing → the bill → Cancel), then refund here.`];
   }
-  const amount = b.amount ? r2(b.amount) : o.total;
-  if (!(amount > 0 && amount <= o.total)) return [400, `Enter an amount up to ₹${o.total}.`];
+  const already = r2(o.refund_amount || 0), left = r2(o.total - already);
+  if (!(left > 0)) return [400, 'This order is already fully refunded.'];
+  const amount = b.amount ? r2(b.amount) : left;
+  if (!(amount > 0 && amount <= left)) return [400, `Enter an amount up to ₹${left}${already ? ` (₹${already} already refunded)` : ''}.`];
   const reason = clean(b.reason, 120);
   if (reason.length < 3) return [400, 'Give a reason for the refund.'];
   let rf;
   try { rf = await rzp(env, 'POST', `/payments/${o.rp_payment_id}/refund`, { amount: Math.round(amount * 100), notes: { order_no: o.order_no, reason, by: me.name } }); }
   catch (e) { return [400, `Razorpay refused the refund: ${e.message}`]; }
   await env.DB.prepare("UPDATE web_orders SET refund_id=?, refund_amount=?, refunded_at=strftime('%Y-%m-%dT%H:%M:%SZ','now'), status=?, staff_note=?, handled_by=? WHERE id=?")
-    .bind(rf.id, amount, amount >= o.total ? 'refunded' : o.status, `Refund ₹${amount}: ${reason}`, me.name, id).run();
+    .bind(rf.id, r2(already + amount), already + amount >= o.total ? 'refunded' : o.status, `Refund ₹${r2(already + amount)}${already ? ` (₹${already} + ₹${amount})` : ''}: ${reason}`, me.name, id).run();
   await H.audit(env, me, 'shop.refund', 'web_order', id, `${o.order_no} ₹${amount} ${reason}`);
-  return [200, null, { refund_id: rf.id, amount }];
+  return [200, null, { refund_id: rf.id, amount, refunded: r2(already + amount) }];
 }
 async function adminItems(env) {
   const { results } = await env.DB.prepare(`${ITEM_SQL} WHERE i.active=1 AND i.sellable=1 AND i.price > 0 ORDER BY i.web_sell DESC, d.name, i.name`).all();
