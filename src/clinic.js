@@ -17,6 +17,7 @@ import { PDFDocument, StandardFonts, rgb } from './vendor/pdf-lib.esm.min.js';
 import { json, sameOrigin, clean, nz, h, normalisePhone, sha256 } from './util.js';
 import { verifySecret, hashSecret, handleEms } from './ems.js';
 import { shopAdminRoute } from './shop.js';
+import { companyRoute, canCompanyDocs } from './codocs.js';
 import { stockRoute, stockOutForInvoice, stockBackForInvoice, stockAlertStmts, stockAlertsFrom } from './stock.js';
 import { careRoute, uploadPhoto, recallStmt } from './care.js';
 import { hrRoute, kioskRoute, scanRoute, uploadSickCert } from './hr.js';
@@ -126,9 +127,9 @@ function shell(base) {
 <link rel="icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=11">
-<link rel="modulepreload" href="/clinic/app.js?v=48"><link rel="modulepreload" href="/ems/core.js?v=15">
+<link rel="modulepreload" href="/clinic/app.js?v=49"><link rel="modulepreload" href="/ems/core.js?v=15">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/clinic/app.js?v=48"></script></body></html>`;
+<script type="module" src="/clinic/app.js?v=49"></script></body></html>`;
 }
 
 // Attendance screen for the clinic desktop: shows the rotating clock-in QR code.
@@ -167,6 +168,13 @@ async function route(request, env, url, p, base) {
     const [st, e, x] = await uploadSickCert(request, env, u, +certM[1]);
     return st === 200 ? api({ ok: true, ...x }) : api({ ok: false, error: e }, st);
   }
+  // Company document upload: raw file body (access checked in codocs.js).
+  if (p === '/company/upload' && m === 'POST') {
+    if (!sameOrigin(request)) return api({ ok: false, error: 'Forbidden' }, 403);
+    const { me: u } = await clinicSession(request, env);
+    if (!u || u.limited) return api({ ok: false, error: 'Please sign in.' }, 401);
+    const cr = await companyRoute(request, env, u, p, m, {}, () => null, { api, done }); if (cr) return cr;
+  }
   // Expense receipt upload: raw file body.
   if (p === '/expenses/file' && m === 'POST') {
     if (!sameOrigin(request)) return api({ ok: false, error: 'Forbidden' }, 403);
@@ -180,7 +188,7 @@ async function route(request, env, url, p, base) {
   }
   if (m !== 'GET' && !(m === 'DELETE' && !request.headers.get('content-type'))) {
     if (!(request.headers.get('content-type') || '').includes('application/json')) return api({ ok: false, error: 'Unsupported' }, 415);
-    if (parseInt(request.headers.get('content-length') || '0', 10) > (p === '/catalogue/import' ? 600000 : 60000)) return api({ ok: false, error: 'Too large' }, 413);
+    if (parseInt(request.headers.get('content-length') || '0', 10) > (p === '/catalogue/import' ? 600000 : /^\/shop\/items\/\d+\/image$/.test(p) ? 2200000 : 60000)) return api({ ok: false, error: 'Too large' }, 413);
     try { b = await request.json(); } catch { return bad('Invalid request'); }
     if (!b || typeof b !== 'object') return bad('Invalid request');
   }
@@ -198,7 +206,7 @@ async function route(request, env, url, p, base) {
   const q = k => url.searchParams.get(k);
   let r;
 
-  if (p === '/boot' && m === 'GET') return api({ ok: true, me, ...(await boot(env)) });
+  if (p === '/boot' && m === 'GET') return api({ ok: true, me, codocs: await canCompanyDocs(env, me), ...(await boot(env)) });
   if (p === '/dashboard' && m === 'GET') return api({ ok: true, ...(await dashboard(env, me)) });
   if (p === '/alerts' && m === 'GET') return api({ ok: true, ...(await visitAlerts(env)) });
 
@@ -293,6 +301,7 @@ async function route(request, env, url, p, base) {
   if (p === '/reports/outstanding' && m === 'GET') return api({ ok: true, invoices: await outstanding(env) });
 
   // Stock & purchasing (src/stock.js)
+  { const co = await companyRoute(request, env, me, p, m, b, q, { api, done }); if (co) return co; }
   { const sh = await shopAdminRoute(request, env, me, p, m, b, q, { api, done, canManage, audit, createInvoiceWithLines, finalise, recordPayment, savePatient }); if (sh) return sh; }
   const sr = await stockRoute(request, env, me, p, m, b, q);
   if (sr) return sr;
