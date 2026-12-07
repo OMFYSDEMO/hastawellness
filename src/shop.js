@@ -226,7 +226,7 @@ const SHOP_CSS = `.shopbar{display:flex;flex-wrap:wrap;gap:8px;margin:22px 0 8px
 export async function shopPage(env, url) {
   const items = await liveItems(env), live = await shopOpen(env);
   const cats = CATS.filter(c => items.some(i => i.cat === c));
-  const card = i => `<article class="pc" data-cat="${h(i.cat)}"><div class="im">${i.image ? `<img src="${h(i.image)}" alt="${h(i.title)}" loading="lazy">` : CAT_ICON[i.cat] || '✦'}</div><div class="bd"><small>${h(i.cat)}</small><h3>${h(i.title)}</h3>${i.desc ? `<p>${h(i.desc)}</p>` : ''}
+  const card = i => `<article class="pc" id="item-${i.id}" data-cat="${h(i.cat)}"><div class="im">${i.image ? `<img src="${h(i.image)}" alt="${h(i.title)}" loading="lazy">` : CAT_ICON[i.cat] || '✦'}</div><div class="bd"><small>${h(i.cat)}</small><h3>${h(i.title)}</h3>${i.desc ? `<p>${h(i.desc)}</p>` : ''}
     <div class="pr"><span><b>${inr(i.price)}</b>${i.list > i.price ? `<s>${inr(i.list)}</s>` : ''}</span>${i.out ? '<button class="btn light" disabled>Out of stock</button>' : live ? `<button class="btn" data-add="${i.id}">Add <span>+</span></button>` : '<a class="btn light" href="tel:+919778458883">Call to book</a>'}</div></div></article>`;
   const body = `<div class="wrap"><p class="crumbs"><a href="/">Home</a> / Shop</p>
 <div class="eyebrow">HASTA WELLNESS · SHOP &amp; BOOK ONLINE</div><h1>Pay online for packages, treatments <em>and products.</em></h1>
@@ -250,7 +250,18 @@ ${items.length && !live ? '<div class="okmsg" style="margin-top:20px">Online pay
 <button class="btn" type="submit" style="width:100%;justify-content:center;margin-top:14px">Pay securely <span data-pay></span></button>
 <p class="paynote">Payments are processed securely by Razorpay. Your UPI app or bank statement will show <b>HASWEL CARE Private Limited</b>, the company that runs Hasta Wellness. UPI, cards, net banking and wallets accepted. Please don't share medical details here.</p></form></div></div>
 <script type="application/json" id="shopdata">${JSON.stringify(items.map(i => ({ id: i.id, t: i.title, p: i.price, k: i.kind, m: i.max, o: i.out }))).replace(/</g, '\\u003c')}</script><script src="/assets/shop.js?v=2" defer></script>`;
-  const ld = [{ '@context': 'https://schema.org', '@type': 'ItemList', name: 'Hasta Wellness online shop', itemListElement: items.slice(0, 50).map((i, n) => ({ '@type': 'ListItem', position: n + 1, item: { '@type': i.kind === 'product' ? 'Product' : 'Service', name: i.title, ...(i.kind === 'product' ? { offers: { '@type': 'Offer', price: String(i.price), priceCurrency: 'INR', availability: i.out ? 'https://schema.org/OutOfStock' : 'https://schema.org/InStock' } } : { offers: { '@type': 'Offer', price: String(i.price), priceCurrency: 'INR' } }) } })) }];
+  // Structured data. No ratings or reviews are added: Google only allows genuine customer reviews.
+  const O = url.origin, until = new Date(Date.now() + 180 * 864e5).toISOString().slice(0, 10);
+  const seller = { '@type': 'Organization', name: 'Hasta Wellness (HASWEL CARE Private Limited)', url: O + '/' };
+  const returns = { '@type': 'MerchantReturnPolicy', applicableCountry: 'IN', returnPolicyCategory: 'https://schema.org/MerchantReturnFiniteReturnWindow', merchantReturnDays: 7, returnMethod: 'https://schema.org/ReturnInStore', returnFees: 'https://schema.org/FreeReturn', merchantReturnLink: O + '/refund-policy/' };
+  const ld = [{ '@context': 'https://schema.org', '@type': 'ItemList', name: 'Hasta Wellness online shop', itemListElement: items.slice(0, 50).map((i, n) => {
+    const link = `${O}/shop/#item-${i.id}`;
+    const offer = { '@type': 'Offer', url: link, price: String(i.price), priceCurrency: 'INR', priceValidUntil: until, seller };
+    const base = { name: i.title, url: link, ...(i.desc ? { description: i.desc } : {}), ...(i.image ? { image: O + i.image } : {}) };
+    return { '@type': 'ListItem', position: n + 1, item: i.kind === 'product'
+      ? { '@type': 'Product', ...base, sku: `HW-${i.id}`, category: i.cat, offers: { ...offer, itemCondition: 'https://schema.org/NewCondition', availability: i.out ? 'https://schema.org/OutOfStock' : 'https://schema.org/InStock', hasMerchantReturnPolicy: returns } }
+      : { '@type': 'Service', ...base, provider: seller, offers: offer } };
+  }) }];
   return htmlResponse(url, chrome(url.origin, 'Shop & book online | Hasta Wellness, Kazhakkoottam', 'Pay online for health checks, treatment packages and skin, hair and oral care products at Hasta Wellness, Kazhakkoottam. UPI, cards and net banking via Razorpay.', '/shop/', body, ld,
     { css: SHOP_CSS, fine: 'Payments by Razorpay', bar: '<a class="primary" href="#" data-cartbar>View cart ↗</a>' }));
 }
