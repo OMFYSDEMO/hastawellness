@@ -222,9 +222,13 @@ function payFor(prof, month, days) {
 }
 export async function monthData(env, month, staffIds) {
   const from = month + '-01', to = month + '-31', s = await settings(env);
-  const where = staffIds ? `WHERE p.staff_id IN (${staffIds.map(() => '?').join(',')})` : 'WHERE p.attendance_required=1';
+  // Whole-team views list only people employed at some point in the month: leavers drop off from the month
+  // after their last day (their final month still shows, for the last salary) and new joiners appear from their joining month.
+  const where = staffIds ? `WHERE p.staff_id IN (${staffIds.map(() => '?').join(',')})`
+    : "WHERE p.attendance_required=1 AND (p.left_on IS NULL OR p.left_on = '' OR p.left_on >= ?) AND (p.joined_on IS NULL OR p.joined_on = '' OR p.joined_on <= ?)";
+  const binds = staffIds || [from, to];
   const [profs, att, leaves, hol, abs] = await env.DB.batch([
-    env.DB.prepare(`SELECT p.*, s.name, s.role, s.active FROM cl_staff_pay p JOIN ems_staff s ON s.id=p.staff_id ${where} ORDER BY s.name`).bind(...(staffIds || [])),
+    env.DB.prepare(`SELECT p.*, s.name, s.role, s.active FROM cl_staff_pay p JOIN ems_staff s ON s.id=p.staff_id ${where} ORDER BY s.name`).bind(...binds),
     env.DB.prepare('SELECT * FROM cl_attendance WHERE day >= ? AND day <= ? ORDER BY in_at').bind(from, to),
     env.DB.prepare("SELECT * FROM cl_leave WHERE status IN ('approved','pending') AND from_date <= ? AND to_date >= ?").bind(to, from),
     env.DB.prepare('SELECT * FROM cl_holidays WHERE day >= ? AND day <= ?').bind(from, to),
