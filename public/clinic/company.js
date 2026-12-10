@@ -18,7 +18,7 @@ export async function viewCompany(MAIN, tab, ctx) {
   const docsOf = pid => D.docs.filter(d => (d.person_id || null) === (pid || null) && (tab === 'archived' ? d.archived : !d.archived));
   const totalShares = D.people.filter(p => p.active && p.shares).reduce((a, p) => a + p.shares, 0);
   const who = D.access.map(id => (D.staff.find(s => s.id === id) || {}).name).filter(Boolean);
-  const tabs = [['company', 'Company'], ['people', 'Directors & shareholders'], ['archived', 'Archived']].concat(D.super ? [['access', 'Access']] : []);
+  const tabs = [['company', 'Company'], ['people', 'Directors & shareholders'], ['loans', 'Director loans'], ['archived', 'Archived']].concat(D.super ? [['access', 'Access']] : []);
   const docRow = d => `<div class="row" style="flex-wrap:wrap"><span style="flex:none;width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:var(--teal-mist,#eef5f4);color:var(--teal)">${icon(d.file_type === 'application/pdf' ? 'file-text' : 'camera', 17)}</span>
       <div class="grow" style="min-width:220px"><b>${esc(d.title)}</b> ${expiryPill(d, D.today)}
         <span class="small muted" style="display:block">${esc(d.category)}${d.doc_no ? ' · No. ' + esc(d.doc_no) : ''}${d.issued_on ? ' · issued ' + esc(fD(d.issued_on)) : ''}${d.file_size ? ' · ' + kb(d.file_size) : ''} · added by ${esc(d.uploaded_by || '—')}</span>
@@ -28,8 +28,23 @@ export async function viewCompany(MAIN, tab, ctx) {
   const byCat = (list, cats) => cats.map(c => [c, list.filter(d => d.category === c)]).filter(([, l]) => l.length)
     .map(([c, l]) => `<div class="small muted" style="padding:12px 18px 4px;font-weight:700;letter-spacing:.06em;text-transform:uppercase">${esc(c)}</div>${l.map(docRow).join('')}`).join('');
 
-  let body = '';
-  if (tab === 'company') {
+  let body = '', L = null;
+  if (tab === 'loans') {
+    L = await api('/clinic/company/loans');
+    const inr = n => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+    const nameOf = id => (L.directors.find(p => p.id === id) || {}).name || '—';
+    body = `<p class="small muted" style="margin:-4px 0 12px">Money a director lends HASWEL CARE to cover a shortfall, and what the company has paid back. Remuneration is not recorded here: it goes in Expenses as "Directors' remuneration".</p>
+      ${L.directors.length ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-bottom:14px">${L.balances.map(b => `<section class="panel" style="margin:0"><b>${esc(b.name)}</b>
+        <table style="width:100%;margin-top:8px;font-size:14px"><tr><td class="muted">Lent to the company</td><td style="text-align:right">${inr(b.lent)}</td></tr><tr><td class="muted">Repaid by the company</td><td style="text-align:right">${inr(b.repaid)}</td></tr>
+        <tr><td style="padding-top:6px"><b>${b.owed >= 0 ? 'Company owes' : 'Over-repaid'}</b></td><td style="text-align:right;padding-top:6px"><b style="font-size:18px;color:${b.owed < 0 ? '#a33' : 'var(--teal)'}">${inr(Math.abs(b.owed))}</b></td></tr></table>
+        ${b.owed < 0 ? '<p class="small" style="color:#a33;margin:6px 0 0">Repayments are more than the loans recorded. Add the money lent.</p>' : ''}</section>`).join('')}</div>` : `<section class="panel">${emptyState('users', 'Add the directors on the "Directors & shareholders" tab first.')}</section>`}
+      ${L.unmatched.length ? `<section class="panel flush" style="margin-bottom:14px"><div style="padding:14px 18px 4px"><b>Repayments in Expenses not yet matched to a director</b><span class="small muted" style="display:block">Expenses under "Director loans & reimbursements". Match each one so it counts once.</span></div>
+        <div class="rows">${L.unmatched.map(x => `<div class="row"><div class="grow"><b>${inr(x.amount)}</b> · ${esc(fD(x.spent_on))} · ${esc(x.payee || '')}<span class="small muted" style="display:block">${esc(x.description || '')}</span></div><button class="btn sm" data-match="${x.id}">Match to director</button></div>`).join('')}</div></section>` : ''}
+      <section class="panel flush"><div class="rows">${L.entries.length ? L.entries.map(e => `<div class="row" style="${e.voided ? 'opacity:.5' : ''}"><span class="pill" style="background:${e.kind === 'in' ? 'var(--teal-mist,#eef5f4)' : '#fff4e0'};color:${e.kind === 'in' ? 'var(--teal)' : '#8a5a00'}">${e.kind === 'in' ? 'Lent' : 'Repaid'}</span>
+        <div class="grow"><b>${inr(e.amount)}</b> · ${esc(nameOf(e.person_id))} · ${esc(fD(e.txn_date))}${e.mode ? ' · ' + esc(L.modes[e.mode] || e.mode) : ''}${e.reference ? ' · ref ' + esc(e.reference) : ''}
+          <span class="small muted" style="display:block">${esc(e.note || e.exp_desc || '')}${e.expense_id ? ' · linked to expense' : ''}${e.voided ? ' · VOIDED: ' + esc(e.void_reason || '') : ''}</span></div>
+        ${e.voided ? '' : `<button class="btn sm ghost" data-void="${e.id}">Void</button>`}</div>`).join('') : emptyState('file-text', 'No entries yet. Record each time a director puts money in, and each repayment.')}</div></section>`;
+  } else if (tab === 'company') {
     const list = docsOf(null);
     body = `<section class="panel flush"><div class="rows">${list.length ? byCat(list, D.cats) : emptyState('file-text', 'No company documents yet. Start with the Certificate of Incorporation, company PAN, GST certificate, MOA and AOA.')}</div></section>`;
   } else if (tab === 'people') {
@@ -51,7 +66,7 @@ export async function viewCompany(MAIN, tab, ctx) {
   }
 
   MAIN.innerHTML = `<div class="head"><div><h1>Company documents</h1><p>HASWEL CARE Private Limited · company records, directors and shareholders.<br><span style="display:inline-flex;gap:5px;align-items:center">${icon('lock', 13)}Private: clinic admin${who.length ? ', ' + esc(who.join(', ')) : ' only'}. Every view and download is logged.</span></p></div>
-    <div class="acts">${tab === 'people' ? `<button class="btn ghost" data-newp>${icon('user-plus', 16)}Add person</button>` : ''}${tab !== 'access' ? `<button class="btn" data-newd>${icon('upload', 16)}Add document</button>` : ''}</div></div>
+    <div class="acts">${tab === 'people' ? `<button class="btn ghost" data-newp>${icon('user-plus', 16)}Add person</button>` : ''}${tab === 'loans' ? `<button class="btn" data-lin>${icon('plus', 16)}Money lent</button><button class="btn ghost" data-lout>${icon('check', 16)}Repayment</button>` : tab !== 'access' ? `<button class="btn" data-newd>${icon('upload', 16)}Add document</button>` : ''}</div></div>
     ${D.expiring.length ? `<div class="notice" style="margin-bottom:12px">${icon('alert-triangle', 16)}<span><b>Renew soon:</b> ${D.expiring.map(d => `${esc(d.title)}${d.person_id ? ' — ' + esc((D.people.find(p => p.id === d.person_id) || {}).name || '') : ''} (${d.expires_on < D.today ? 'expired' : 'expires'} ${esc(fD(d.expires_on))})`).join(' · ')}</span></div>` : ''}
     <div class="seg" style="margin-bottom:14px">${tabs.map(([k, l]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${l}</button>`).join('')}</div>${body}`;
 
@@ -59,6 +74,12 @@ export async function viewCompany(MAIN, tab, ctx) {
   MAIN.querySelectorAll('[data-t]').forEach(b => b.onclick = () => ctx.go(`#/company?tab=${b.dataset.t}`));
   MAIN.querySelector('[data-newd]')?.addEventListener('click', () => docModal(D, null, tab === 'people' && D.people[0] ? D.people[0].id : null, reload));
   MAIN.querySelector('[data-newp]')?.addEventListener('click', () => personModal(D, null, reload));
+  if (L) {
+    MAIN.querySelector('[data-lin]')?.addEventListener('click', () => loanModal(L, 'in', null, reload));
+    MAIN.querySelector('[data-lout]')?.addEventListener('click', () => loanModal(L, 'out', null, reload));
+    MAIN.querySelectorAll('[data-match]').forEach(b => b.onclick = () => loanModal(L, 'out', L.unmatched.find(x => x.id === +b.dataset.match), reload));
+    MAIN.querySelectorAll('[data-void]').forEach(b => b.onclick = () => { const reason = prompt('Reason for voiding this entry?'); if (reason) api(`/clinic/company/loans/${b.dataset.void}/void`, { method: 'PUT', body: { reason } }).then(() => { toast('Voided'); reload(); }).catch(e => toast(e.message, true)); });
+  }
   MAIN.querySelectorAll('[data-addp]').forEach(b => b.onclick = () => docModal(D, null, +b.dataset.addp, reload));
   MAIN.querySelectorAll('[data-ep]').forEach(b => b.onclick = () => personModal(D, D.people.find(p => p.id === +b.dataset.ep), reload));
   MAIN.querySelectorAll('[data-ed]').forEach(b => b.onclick = () => { const d = D.docs.find(x => x.id === +b.dataset.ed); docModal(D, d, d.person_id, reload); });
@@ -117,5 +138,22 @@ function docModal(D, d, personId, reload) {
         if (file) body.file = await uploadFile(file);
         return api(edit ? `/clinic/company/docs/${d.id}` : '/clinic/company/docs', { method: edit ? 'PUT' : 'POST', body });
       }, true).then(() => { toast('Saved'); close(); reload(); }).catch(e => toast(e.message, true));
+    } });
+}
+
+function loanModal(L, kind, exp, reload) {
+  if (!L.directors.length) return toast('Add the directors first.', true);
+  const guess = exp ? (L.directors.find(p => (exp.payee || '').toLowerCase().includes(p.name.toLowerCase().split(' ').pop().toLowerCase()) || (exp.payee || '').toLowerCase().includes(p.name.toLowerCase().split(' ')[0].toLowerCase())) || {}).id : '';
+  modal({ title: kind === 'in' ? 'Money lent by a director' : exp ? 'Match repayment to a director' : 'Repayment to a director', body: `<form data-f class="stack">
+    ${field('Director', sel('person_id', L.directors.map(p => [p.id, p.name]), guess || L.directors[0].id))}
+    <div class="grid2">${field('Date', `<input class="in" type="date" name="txn_date" value="${esc(exp ? exp.spent_on : new Date().toISOString().slice(0, 10))}" ${exp ? 'readonly' : ''}>`)}${field('Amount (₹)', inp('amount', exp ? exp.amount : '', `type="number" step="0.01" min="1" ${exp ? 'readonly' : ''}`))}</div>
+    <div class="grid2">${field('Paid by', sel('mode', Object.entries(L.modes), exp ? (exp.mode === 'bank' ? 'bank' : exp.mode) : 'bank'))}${field('Reference', inp('reference', '', 'maxlength="80" placeholder="UTR / cheque no."'), 'optional')}</div>
+    ${field('Note', inp('note', exp ? exp.description || '' : '', 'maxlength="300" placeholder="' + (kind === 'in' ? 'e.g. to pay rent while collections were short' : 'e.g. part repayment of October loan') + '"'))}</form>
+    ${exp ? '<p class="small muted">This repayment is already in Expenses; matching it here does not add a second payment.</p>' : kind === 'out' ? '<p class="small muted">If you also enter this payment in Expenses, use the category "Director loans & reimbursements" and match it here instead, so it is not counted twice.</p>' : ''}`,
+    actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>${icon('check', 16)}Save</button>`,
+    onMount(el, close) {
+      const f = el.querySelector('[data-f]'), sv = el.querySelector('[data-save]');
+      sv.onclick = () => busy(sv, () => api('/clinic/company/loans', { method: 'POST', body: { ...formData(f), kind, expense_id: exp ? exp.id : null } }), true)
+        .then(() => { toast('Saved'); close(); reload(); }).catch(e => toast(e.message, true));
     } });
 }

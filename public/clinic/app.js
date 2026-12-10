@@ -5,7 +5,7 @@ import {
 } from '../ems/core.js?v=15';
 import { leadFollowModal, fuSummary } from '../ems/leadfu.js?v=1';
 import { viewShop } from './shop.js?v=7';
-import { viewCompany } from './company.js?v=1';
+import { viewCompany } from './company.js?v=2';
 
 const app = document.getElementById('app');
 let ME, B, MAIN, CAT = null;
