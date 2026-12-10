@@ -202,6 +202,13 @@ async function webhook(request, env, url, ctx) {
 
 /* ---------------- Photos ---------------- */
 export async function shopImage(env, key) {
+  // Photos prepared outside the app (e.g. cleaned-up pack shots) live with the site's static files under /img/shop/.
+  const st = /^static\/([a-z0-9\-]+\.(jpg|png|webp))$/.exec(key);
+  if (st && env.ASSETS) {
+    const r = await env.ASSETS.fetch(new Request(`https://assets.local/img/shop/${st[1]}`));
+    if (!r.ok) return new Response('Not found', { status: 404 });
+    return new Response(r.body, { headers: { 'content-type': r.headers.get('content-type') || 'image/webp', 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff' } });
+  }
   if (!/^shop\/[a-z0-9\-]+\.(jpg|png|webp)$/.test(key) || !env.CVS) return new Response('Not found', { status: 404 });
   const obj = await env.CVS.get(key);
   if (!obj) return new Response('Not found', { status: 404 });
@@ -555,7 +562,7 @@ async function saveImage(env, me, id, b, H) {
   await env.CVS.put(key, bytes, { httpMetadata: { contentType: `image/${m[1]}` } });
   const old = await env.DB.prepare('SELECT web_image FROM cl_items WHERE id=?').bind(id).first();
   await env.DB.prepare('UPDATE cl_items SET web_image=? WHERE id=?').bind(key, id).run();
-  if (old && old.web_image) await env.CVS.delete(old.web_image).catch(() => {});
+  if (old && old.web_image && old.web_image.startsWith('shop/')) await env.CVS.delete(old.web_image).catch(() => {});
   await H.audit(env, me, 'shop.image', 'item', id, key);
   return [200, null, { web_image: key }];
 }
