@@ -14,7 +14,7 @@ const parse = (s, f) => { try { return s ? JSON.parse(s) : f; } catch { return f
 
 export const EXP_CATS = ['Rent', 'Electricity & water', 'Internet & phone', 'Salaries & wages', 'Consultant fees', 'Lab & outsourced work', 'Clinic consumables',
   'Housekeeping & cleaning', 'Repairs & maintenance', 'Marketing & advertising', 'Printing & stationery', 'Travel & conveyance', 'Staff welfare & refreshments',
-  'Professional fees', 'Bank charges', 'Taxes, licences & fees', 'Equipment', "Director's drawings", 'Director loans & reimbursements', 'Miscellaneous'];
+  'Professional fees', 'Bank charges', 'Taxes, licences & fees', 'Equipment', "Directors' remuneration", 'Director loans & reimbursements', 'Miscellaneous'];
 export const EXP_MODES = { cash: 'Cash', upi: 'UPI', card: 'Card', bank: 'Bank transfer / cheque' };
 const isMgr = me => me.admin || me.role === 'manager';
 
