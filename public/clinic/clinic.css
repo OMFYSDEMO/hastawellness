@@ -146,3 +146,4 @@ table.attgrid td[data-cell]{cursor:pointer}table.attgrid td[data-cell]:hover{bac
 .batch-ed td:first-child .in::placeholder{text-transform:none}
 
 .dc.st-pre{background:#eef3f1;color:#7f9a92}
+.bank-t th,.bank-t td{padding:8px 12px;border-bottom:1px solid var(--line-soft);text-align:left;white-space:nowrap}.bank-t th{font-size:12px;color:var(--muted);font-weight:600}.bank-t td.n,.bank-t th.n{text-align:right;font-variant-numeric:tabular-nums}

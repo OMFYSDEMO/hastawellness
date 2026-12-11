@@ -101,7 +101,7 @@ async function saveSupplier(env, me, id, b) {
   await audit(env, me, 'supplier.save', 'supplier', id, name);
   return OK({ id });
 }
-async function addSupplierPayment(env, me, b) {
+export async function addSupplierPayment(env, me, b) {
   const sid = parseInt(b.supplier_id, 10), amount = r2(b.amount), mode = PAY_MODES[b.mode] ? b.mode : null;
   if (!(await env.DB.prepare('SELECT 1 FROM cl_suppliers WHERE id=?').bind(sid).first())) return R(400, 'Choose the supplier.');
   if (!(amount > 0)) return R(400, 'Enter the amount paid.');

@@ -18,6 +18,7 @@ import { json, sameOrigin, clean, nz, h, normalisePhone, sha256 } from './util.j
 import { verifySecret, hashSecret, handleEms } from './ems.js';
 import { shopAdminRoute, shopImage } from './shop.js';
 import { companyRoute, canCompanyDocs } from './codocs.js';
+import { bankRoute } from './bank.js';
 import { stockRoute, stockOutForInvoice, stockBackForInvoice, stockAlertStmts, stockAlertsFrom } from './stock.js';
 import { careRoute, uploadPhoto, recallStmt } from './care.js';
 import { hrRoute, kioskRoute, scanRoute, uploadSickCert } from './hr.js';
@@ -128,17 +129,17 @@ function shell(base) {
 <title>Hasta Clinic</title>
 <link rel="icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=11">
-<link rel="modulepreload" href="/clinic/app.js?v=55"><link rel="modulepreload" href="/ems/core.js?v=15">
+<link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=12">
+<link rel="modulepreload" href="/clinic/app.js?v=56"><link rel="modulepreload" href="/ems/core.js?v=15">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/clinic/app.js?v=55"></script></body></html>`;
+<script type="module" src="/clinic/app.js?v=56"></script></body></html>`;
 }
 
 // Attendance screen for the clinic desktop: shows the rotating clock-in QR code.
 function kioskShell(base) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><meta name="ems-base" content="${h(base)}"><title>Staff attendance · Hasta</title>
-<link rel="icon" href="/favicon.ico"><link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=11">
+<link rel="icon" href="/favicon.ico"><link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=12">
 </head><body class="kiosk-body"><div id="kiosk" class="kiosk"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
 <script type="module" src="/clinic/kiosk.js?v=1"></script></body></html>`;
 }
@@ -190,7 +191,7 @@ async function route(request, env, url, p, base) {
   }
   if (m !== 'GET' && !(m === 'DELETE' && !request.headers.get('content-type'))) {
     if (!(request.headers.get('content-type') || '').includes('application/json')) return api({ ok: false, error: 'Unsupported' }, 415);
-    if (parseInt(request.headers.get('content-length') || '0', 10) > (p === '/catalogue/import' ? 600000 : /^\/shop\/items\/\d+\/image$/.test(p) ? 2200000 : 60000)) return api({ ok: false, error: 'Too large' }, 413);
+    if (parseInt(request.headers.get('content-length') || '0', 10) > (p === '/catalogue/import' || p === '/bank/import' ? 900000 : /^\/shop\/items\/\d+\/image$/.test(p) ? 2200000 : 60000)) return api({ ok: false, error: 'Too large' }, 413);
     try { b = await request.json(); } catch { return bad('Invalid request'); }
     if (!b || typeof b !== 'object') return bad('Invalid request');
   }
@@ -293,6 +294,7 @@ async function route(request, env, url, p, base) {
     if ((r = p.match(/^\/expenses\/(\d+)\/void$/)) && m === 'POST') return done(await EXP.voidExpense(env, me, +r[1], b));
     if ((r = p.match(/^\/expenses\/(\d+)\/receipt$/)) && m === 'GET') { const f = await EXP.receiptFile(env, +r[1]); if (!f) return api({ ok: false, error: 'Not found' }, 404); return new Response(f.obj.body, { headers: { 'content-type': f.r.type, 'content-disposition': `inline; filename="${f.r.name.replace(/"/g, '')}"`, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' } }); }
   }
+  if (p.startsWith('/bank')) { const br = await bankRoute(env, me, p, m, b, q, { api, done }); if (br) return br; }
   if (p === '/cash/opening' && m === 'PUT') return done(await setOpening(env, me, b));
   if (p === '/cash/deposits' && m === 'POST') { if (!canManage(me)) return api({ ok: false, error: 'Managers or admins only.' }, 403); return done(await addDeposit(env, me, b)); }
 

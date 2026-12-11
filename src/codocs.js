@@ -163,7 +163,7 @@ async function loans(env) {
   });
   return { directors: pp.results || [], entries, balances, unmatched: ux.results || [], modes: LOAN_MODES };
 }
-async function saveLoan(env, me, b) {
+export async function saveLoan(env, me, b) {
   const pid = parseInt(b.person_id, 10), kind = b.kind === 'out' ? 'out' : b.kind === 'in' ? 'in' : null, amt = r2(Number(b.amount));
   if (!kind) return [400, 'Choose money lent or repayment.'];
   if (!(amt > 0 && amt <= 1e8)) return [400, 'Enter the amount.'];

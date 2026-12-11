@@ -6,6 +6,7 @@ import {
 import { leadFollowModal, fuSummary } from '../ems/leadfu.js?v=1';
 import { viewShop } from './shop.js?v=7';
 import { viewCompany } from './company.js?v=2';
+import { viewBank } from './bank.js?v=1';
 
 const app = document.getElementById('app');
 let ME, B, MAIN, CAT = null;
@@ -67,7 +68,7 @@ function login(note) {
 function mount() {
   app.innerHTML = `<div class="shell"><aside class="side">
     <div class="brand"><img src="/img/hasta-emblem.webp" alt="" width="34" height="34"><div><b>Hasta Clinic</b><span>${esc(B.settings.trade_name)}</span></div></div>
-    <nav class="nav" aria-label="Main">${(ME.limited ? [['attendance', 'clock', 'My attendance'], ['documents', 'file-text', 'My documents']] : (canManage() ? NAV.slice(0, 5).concat([['expenses', 'circle-dollar-sign', 'Expenses']], NAV.slice(5)) : NAV).concat([['attendance', 'clock', 'My attendance'], ['documents', 'file-text', 'My documents']], hrUser() || isDoc() ? [['staff', 'calendar-check', 'Staff']] : [], B.codocs && !ME.limited ? [['company', 'lock', 'Company docs']] : [])).map(([k, ic, l]) => `<a href="#/${k}" data-k="${k}">${icon(ic, 20)}<span>${l}</span>${k === 'leads' ? '<i class="badge" data-b hidden></i>' : k === 'shop' ? '<i class="badge" data-sb hidden></i>' : k === '' ? '<i class="badge alert" data-tb hidden></i>' : k === 'documents' ? '<i class="badge alert" data-db hidden></i>' : ''}</a>`).join('')}
+    <nav class="nav" aria-label="Main">${(ME.limited ? [['attendance', 'clock', 'My attendance'], ['documents', 'file-text', 'My documents']] : (canManage() ? NAV.slice(0, 5).concat([['expenses', 'circle-dollar-sign', 'Expenses'], ['bank', 'wallet', 'Bank']], NAV.slice(5)) : NAV).concat([['attendance', 'clock', 'My attendance'], ['documents', 'file-text', 'My documents']], hrUser() || isDoc() ? [['staff', 'calendar-check', 'Staff']] : [], B.codocs && !ME.limited ? [['company', 'lock', 'Company docs']] : [])).map(([k, ic, l]) => `<a href="#/${k}" data-k="${k}">${icon(ic, 20)}<span>${l}</span>${k === 'leads' ? '<i class="badge" data-b hidden></i>' : k === 'shop' ? '<i class="badge" data-sb hidden></i>' : k === '' ? '<i class="badge alert" data-tb hidden></i>' : k === 'documents' ? '<i class="badge alert" data-db hidden></i>' : ''}</a>`).join('')}
       ${ME.limited ? '' : `<div class="nav-sep"></div><a href="#/settings" data-k="settings">${icon('settings', 20)}<span>Settings</span></a>`}</nav>
     <div class="me"><span class="avatar">${esc(initials(ME.name))}</span><div><b>${esc(ME.name)}</b><span>${ME.admin ? 'Admin' : ME.role === 'manager' ? 'Manager' : 'Team'}</span></div>
       <button data-logout aria-label="Sign out" title="Sign out">${icon('log-out', 18)}</button></div>
@@ -101,6 +102,7 @@ async function route() {
     else if (top === 'payments') await viewPayments(q.get('from') || today(), q.get('to') || today());
     else if (top === 'expenses') await viewExpenses(q.get('from') || today().slice(0, 8) + '01', q.get('to') || today());
     else if (top === 'leads') await viewLeads(q.get('s') || 'open', q.get('ch') || '');
+    else if (top === 'bank') { if (!canManage()) return go('#/'); await viewBank(MAIN, q, { go, route }); }
     else if (top === 'company') await viewCompany(MAIN, q.get('tab') || 'company', { go, route });
     else if (top === 'shop') await viewShop(MAIN, q.get('tab') || 'orders', q, { go, route, badge: refreshShopBadge });
     else if (top === 'stock') await viewStock(q.get('tab') || 'stock', q);
