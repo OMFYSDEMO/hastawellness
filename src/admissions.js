@@ -44,6 +44,9 @@ export const DEFAULT_FEE = 20000;
 export const DOCS = { id_proof: ['Photo ID (Aadhaar with number masked, passport, driving licence or voter ID)', true], qualification: ['Qualification certificate', true], bls: ['BLS / CPR certificate (if you have one)', false], photo: ['Passport-size photo', false] };
 export const CHECKS = { id: 'Photo ID matches the applicant', qualification: 'Qualification certificate checked', background: 'Aesthetic therapist, cosmetic doctor or physiotherapist with 6+ months’ experience', bls: 'Valid BLS certificate (or booked before supervised practice)', interview: 'Interview done — communication and attitude suitable' };
 const OFFER_CHECKS = ['id', 'qualification', 'background', 'interview'];
+// Body sculpting (EMSzero Neo) batches take doctors, nurses and EMS trainers.
+export const CHECKS_BY_TRACK = { wbems: CHECKS, neo: { ...CHECKS, background: 'Doctor, nurse or EMS trainer — with device training on the EMSzero Neo before module 4' } };
+const checksFor = track => CHECKS_BY_TRACK[track] || CHECKS;
 const DOC_MAX = 5 * 1024 * 1024;
 const SIGS = { pdf: [[0x25, 0x50, 0x44, 0x46], 'application/pdf'], jpg: [[0xff, 0xd8, 0xff], 'image/jpeg'], png: [[0x89, 0x50, 0x4e, 0x47], 'image/png'] };
 const DEFAULT_REQS = 'Aged 18 or over\nWorking as an aesthetic therapist, cosmetic doctor or physiotherapist, with at least 6 months’ experience\nA valid Basic Life Support (BLS) certificate before supervised practice starts (you can take it during the course)\nComfortable speaking with clients in English or Malayalam\nAble to attend every classroom day and complete the supervised sessions at Hasta, Kazhakkoottam';
@@ -55,7 +58,7 @@ async function settingsOf(env) {
 }
 
 async function batchesWithSeats(env, where = '', ...bind) {
-  const { results } = await env.DB.prepare(`SELECT b.*, m.name machine_name,
+  const { results } = await env.DB.prepare(`SELECT b.*, m.name machine_name, m.track machine_track,
       (SELECT COUNT(*) FROM ems_academy_applications a WHERE a.batch_id=b.id AND a.status IN ('offered','enrolled','completed')) taken,
       (SELECT COUNT(*) FROM ems_academy_applications a WHERE a.batch_id=b.id) applications,
       (SELECT COUNT(*) FROM ems_academy_applications a WHERE a.batch_id=b.id AND a.status IN ('submitted','interview')) to_review
@@ -280,7 +283,7 @@ export async function overview(env) {
     settingsOf(env),
     env.DB.prepare('SELECT id, name FROM ems_machine_types WHERE active=1 ORDER BY name').all().then(r => r.results || []),
   ]);
-  return { batches, applications: apps.map(shapeApp), default_fee: DEFAULT_FEE, settings: s, machines, statuses: APP_STATUS, quals: QUALS, docs: Object.fromEntries(Object.entries(DOCS).map(([k, [l]]) => [k, l])), checks: CHECKS, offer_checks: OFFER_CHECKS };
+  return { batches, applications: apps.map(shapeApp), default_fee: DEFAULT_FEE, settings: s, machines, statuses: APP_STATUS, quals: QUALS, docs: Object.fromEntries(Object.entries(DOCS).map(([k, [l]]) => [k, l])), checks: CHECKS, checks_by_track: CHECKS_BY_TRACK, offer_checks: OFFER_CHECKS };
 }
 
 export async function detail(env, id) {
@@ -362,7 +365,8 @@ export async function act(env, me, id, action, b) {
     const checks = {};
     for (const k of Object.keys(CHECKS)) checks[k] = !!(b.checks && b.checks[k]);
     await env.DB.prepare('UPDATE ems_academy_applications SET checks=?, updated_at=? WHERE id=?').bind(JSON.stringify(checks), nowIso(), id).run();
-    await event(env, id, 'Checks updated', Object.entries(checks).filter(([, v]) => v).map(([k]) => CHECKS[k]).join('; ') || 'none ticked', me.name);
+    const CK = checksFor(batch && batch.machine_type_id ? await trackOfMachine(env, batch.machine_type_id) : 'wbems');
+    await event(env, id, 'Checks updated', Object.entries(checks).filter(([, v]) => v).map(([k]) => CK[k]).join('; ') || 'none ticked', me.name);
     return OK();
   }
   if (action === 'move') {
@@ -412,7 +416,8 @@ export async function act(env, me, id, action, b) {
     if (!(batch.fee > 0)) return R(400, 'Set the batch fee first.');
     const checks = parse(a.checks, {});
     const missing = OFFER_CHECKS.filter(k => !checks[k]);
-    if (missing.length) return R(400, 'Tick these checks first: ' + missing.map(k => CHECKS[k]).join('; ') + '.');
+    const CKo = checksFor(batch.machine_type_id ? await trackOfMachine(env, batch.machine_type_id) : 'wbems');
+    if (missing.length) return R(400, 'Tick these checks first: ' + missing.map(k => CKo[k]).join('; ') + '.');
     if (await seatsTaken() >= batch.seats) return R(400, `All ${batch.seats} seats are offered or taken. Waitlist this applicant, or add seats to the batch.`);
     const expires = isDate(b.offer_expires) && b.offer_expires >= today() ? b.offer_expires : null;
     if (!expires) return R(400, 'Choose the date the offer is held until.');
