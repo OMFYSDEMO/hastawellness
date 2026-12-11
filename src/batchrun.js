@@ -8,7 +8,7 @@
 
 import { clean, nz } from './util.js';
 import { audit } from './hr.js';
-import { masterQual, recordState, RULES, safe } from './academy.js';
+import { masterQual, recordState, RULES, safe, approvedCurriculum, trackData } from './academy.js';
 import { PDFDocument, StandardFonts, rgb } from './vendor/pdf-lib.esm.min.js';
 
 const R = (s, e, x) => [s, e, x];
@@ -135,7 +135,7 @@ export async function batchDetail(env, me, id) {
     modules: parse(cur && cur.modules, []).map(m => ({ no: m.no, title: m.title, hours: m.hours })), taught: TAUGHT_B,
     feedback: { count: fb.length, averages: fbSum, labels: FEEDBACK, recommend: rec.length ? Math.round(rec.reduce((s, n) => s + n, 0) / rec.length * 10) / 10 : null,
       comments: fb.map(x => ({ name: (apps.find(a => a.id === x.application_id) || {}).name, best: x.best, improve: x.improve, recommend: x.recommend })) },
-    messages: msgs, can_teach: await mayTeach(env, me, batch), can_sign: !!batch.machine_type_id && (await masterQual(env, me.id, batch.machine_type_id)).ok, can_manage: isMgr(me),
+    messages: msgs, staff_options: isMgr(me) && batch.internal && batch.machine_type_id ? await staffOptions(env, batch) : [], can_teach: await mayTeach(env, me, batch), can_sign: !!batch.machine_type_id && (await masterQual(env, me.id, batch.machine_type_id)).ok, can_manage: isMgr(me),
   });
 }
 
@@ -396,4 +396,49 @@ export async function submitFeedback(env, me, b) {
   await env.DB.prepare('INSERT INTO ems_academy_feedback (application_id, batch_id, ratings, recommend, best, improve) VALUES (?,?,?,?,?,?)').bind(a.id, a.batch_id, JSON.stringify(ratings), rec >= 0 && rec <= 10 ? rec : null, nz(clean(b.best, 600)), nz(clean(b.improve, 600))).run();
   await event(env, a.id, 'Course feedback received', null, me.name);
   return OK();
+}
+
+/* ------------------------------ internal batches: add Hasta staff ------------------------------ */
+// Existing staff join an internal batch directly: no application form, no fee, no new login. They train with
+// their own staff login; the batch keeps their attendance, module sign-offs and progress like any trainee.
+async function batchTrack(env, batch) { const m = await env.DB.prepare('SELECT track FROM ems_machine_types WHERE id=?').bind(batch.machine_type_id).first(); return trackData(m && m.track); }
+async function staffOptions(env, batch) {
+  const td = await batchTrack(env, batch);
+  const { results } = await env.DB.prepare(`SELECT s.id, s.name, s.skills FROM ems_staff s WHERE s.active=1 AND s.role <> 'trainee' AND s.external=0 AND s.username <> 'hasta'
+    AND NOT EXISTS (SELECT 1 FROM ems_academy_applications a WHERE a.batch_id=? AND a.staff_id=s.id AND a.status IN ('offered','enrolled','completed')) ORDER BY s.name`).bind(batch.id).all();
+  return (results || []).map(r => { const sk = parse(r.skills, []); return { id: r.id, name: r.name, eligible: td.trainee_skills.some(k => sk.includes(k)) }; });
+}
+export async function addStaff(env, me, batchId, b) {
+  if (!isMgr(me)) return R(403, 'Only managers and admins can add staff to a batch.');
+  const batch = await getBatch(env, batchId);
+  if (!batch) return R(404, 'Batch not found.');
+  if (!batch.internal) return R(400, 'Staff can be added directly only to internal batches. External candidates apply online.');
+  if (!batch.machine_type_id) return R(400, 'Set the batch machine first.');
+  if (['completed', 'cancelled'].includes(batch.status)) return R(400, 'This batch is closed.');
+  const td = await batchTrack(env, batch);
+  const st = await env.DB.prepare("SELECT id, name, phone, email, skills, reg_no, qualification FROM ems_staff WHERE id=? AND active=1 AND role <> 'trainee' AND external=0").bind(parseInt(b.staff_id, 10)).first();
+  if (!st) return R(400, 'Choose an active staff member.');
+  const sk = parse(st.skills, []);
+  if (!td.trainee_skills.some(k => sk.includes(k))) return R(400, `${st.name} needs ${td.trainee_label} on their staff account (Settings → Team accounts) for this programme.`);
+  if (await env.DB.prepare("SELECT 1 FROM ems_academy_applications WHERE batch_id=? AND staff_id=? AND status IN ('offered','enrolled','completed')").bind(batchId, st.id).first()) return R(400, `${st.name} is already on this batch.`);
+  const taken = (await env.DB.prepare("SELECT COUNT(*) n FROM ems_academy_applications WHERE batch_id=? AND status IN ('offered','enrolled','completed')").bind(batchId).first()).n;
+  if (taken >= batch.seats) return R(400, `All ${batch.seats} seats are taken. Add seats in the batch settings first.`);
+  // Reuse an open training record on this machine, or open one on the approved curriculum.
+  let rec = await env.DB.prepare("SELECT id FROM ems_training_records WHERE staff_id=? AND machine_type_id=? AND status IN ('in_training','retraining') ORDER BY id DESC LIMIT 1").bind(st.id, batch.machine_type_id).first();
+  let recordId = rec ? rec.id : null, note = '';
+  if (!recordId) {
+    const cur = await approvedCurriculum(env, td.key);
+    if (cur) recordId = (await env.DB.prepare("INSERT INTO ems_training_records (staff_id, machine_type_id, curriculum_id, kind, opened_by) VALUES (?,?,?,'initial',?)").bind(st.id, batch.machine_type_id, cur.id, me.id).run()).meta.last_row_id;
+    else note = ' — training record opens when the medical lead approves the curriculum (Admissions → Open record)';
+  }
+  const y = today().slice(0, 4);
+  const last = await env.DB.prepare("SELECT app_no FROM ems_academy_applications WHERE app_no LIKE ? ORDER BY id DESC LIMIT 1").bind(`EMSA/${y}/%`).first();
+  const appNo = `EMSA/${y}/${String(last ? parseInt(last.app_no.split('/')[2], 10) + 1 : 1).padStart(4, '0')}`;
+  const checks = JSON.stringify({ id: true, qualification: true, background: true, interview: true, bls: false });
+  const id = (await env.DB.prepare(`INSERT INTO ems_academy_applications (app_no, batch_id, name, phone, email, qualification, registration_no, employer, how_heard, status, checks, fee_waived_reason, staff_id, record_id, consent_at, updated_at)
+    VALUES (?,?,?,?,?,?,?,'Hasta Wellness (staff)','Internal — added by ' || ?,'enrolled',?,'Hasta staff — internal training, no fee',?,?,?,?)`)
+    .bind(appNo, batchId, st.name, st.phone || '—', st.email || null, st.qualification || 'Hasta staff', st.reg_no || null, me.name, checks, st.id, recordId, nowIso(), nowIso()).run()).meta.last_row_id;
+  await env.DB.prepare('INSERT INTO ems_academy_events (application_id, action, note, by_name) VALUES (?,?,?,?)').bind(id, 'Added as Hasta staff', `Enrolled directly on internal batch ${batch.code}; uses their staff login; no fee${note}`, me.name).run();
+  await audit(env, me, 'academy.add_staff', 'academy_batch', batchId, `${st.name} added to ${batch.code}${recordId ? '' : note}`);
+  return OK({ id, app_no: appNo, record: !!recordId });
 }

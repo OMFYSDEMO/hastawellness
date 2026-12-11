@@ -188,7 +188,7 @@ function shell(base) {
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ems/app.css?v=14">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/ems/app.js?v=30"></script></body></html>`;
+<script type="module" src="/ems/app.js?v=31"></script></body></html>`;
 }
 
 /* ---------------- Router ---------------- */
@@ -1545,6 +1545,7 @@ async function academyRoute(request, env, url, me, p, m, body, admin) {
       if ((dm = rest.match(/^\/days\/(\d+)\/attendance$/)) && m === 'POST') return full(await BR.markAttendance(env, me, id, +dm[1], body));
       if (rest === '/modules' && m === 'POST') return full(await BR.signModule(env, me, id, body));
       if (rest === '/messages' && m === 'POST') return full(await BR.logMessage(env, me, id, body));
+      if (rest === '/staff' && m === 'POST') return full(await BR.addStaff(env, me, id, body));
       if (rest === '/complete' && m === 'POST') return full(await BR.completeBatch(env, me, id, body));
     }
     if ((b = p.match(/^\/staff\/academy\/applications\/(\d+)\/bls$/)) && m === 'POST') return full(await BR.blsDecision(env, me, +b[1], body));

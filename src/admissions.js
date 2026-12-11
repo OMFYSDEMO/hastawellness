@@ -481,6 +481,7 @@ export async function act(env, me, id, action, b) {
   }
   if (action === 'reset-password') {
     if (!a.staff_id || a.status !== 'enrolled') return R(400, 'Only enrolled trainees have a login.');
+    if (!(await env.DB.prepare("SELECT 1 FROM ems_staff WHERE id=? AND role='trainee'").bind(a.staff_id).first())) return R(400, 'This is a Hasta staff member: they sign in with their own staff login. Reset it in Settings → Team accounts.');
     const pw = tempPassword();
     await env.DB.prepare("UPDATE ems_staff SET pass_hash=? WHERE id=? AND role='trainee'").bind(await hashSecret(pw), a.staff_id).run();
     const u = await env.DB.prepare('SELECT username FROM ems_staff WHERE id=?').bind(a.staff_id).first();
