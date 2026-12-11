@@ -21,10 +21,10 @@ async function upload(file) {
 export async function viewAcademy(MAIN, ME, MACHINES, tab = 'overview', go) {
   const ov = await api('/staff/academy');
   const me = ov.me, mName = id => (ov.machines.find(m => m.id === id) || {}).name || 'Machine';
-  const approved = ov.curricula.find(c => c.status === 'approved');
+  const approved = ov.curricula.find(c => c.status === 'approved' && (c.track || 'wbems') === 'wbems') || ov.curricula.find(c => c.status === 'approved');
   const mgr = ME.role === 'admin' || ME.role === 'manager';
   const tabs = TABS.concat(mgr || me.master_on.length ? [['batches', 'calendar-days', 'Batches']] : [], mgr ? [['admissions', 'user-plus', 'Admissions']] : []);
-  MAIN.innerHTML = `<div class="head"><div><h1>Hasta EMS Academy</h1><p>Training and certification for every trainer, on every machine. Framework v1.0.</p></div>
+  MAIN.innerHTML = `<div class="head"><div><h1>Hasta Academy</h1><p>Training and certification for every EMS trainer and Emsculpt NEO operator, on every machine.</p></div>
       <div class="acts">${me.medical_lead ? pill('good', 'Medical lead') : ''}${me.master_on.length ? pill('active', 'Master Trainer') : ''}</div></div>
     <nav class="tabs">${tabs.map(([k, ic, l]) => `<button data-tab="${k}" class="${k === tab ? 'on' : ''}">${icon(ic, 17)}${l}</button>`).join('')}</nav><div data-body></div>`;
   MAIN.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => go(`#/academy?tab=${b.dataset.tab}`)));
@@ -42,16 +42,15 @@ async function tOverview(el, { ov, me, mName, approved }) {
   el.innerHTML = `<div class="grid2" style="align-items:start">
     <section class="panel"><div class="panel-h"><div class="t">${icon('clipboard-check', 20)}<h3>Is the Academy ready?</h3></div></div>
       <ul style="list-style:none;margin:0;padding:0">
-        ${tick(!!approved, approved ? `Curriculum v${esc(approved.version)} approved by ${esc(approved.approver_name)}` : 'Curriculum awaiting approval by the medical lead')}
-        ${tick(ov.test_ready, ov.test_ready ? 'Question bank approved in every area' : 'Question bank needs approval by the medical lead')}
+        ${Object.values(ov.tracks || {}).map(t => { const a = ov.curricula.find(c => c.status === 'approved' && (c.track || 'wbems') === t.key); const rdy = (ov.ready_by_track || {})[t.key];
+          return tick(!!a, a ? `${esc(t.programme)}: curriculum v${esc(a.version)} approved by ${esc(a.approver_name)}` : `${esc(t.programme)}: curriculum awaiting approval by the medical lead`) + tick(rdy, rdy ? `${esc(t.programme)}: question bank approved in every area` : `${esc(t.programme)}: question bank needs approval by the medical lead`); }).join('')}
         ${tick(masters.length > 0, masters.length ? `${masters.length} Master Trainer${masters.length === 1 ? '' : 's'}: ${esc(masters.map(p => p.name).join(', '))}` : 'No Master Trainers yet: needs a verified external qualification and the Master Trainer course')}
         ${tick(ov.people.some(p => p.skills.includes('medical_lead')), ov.people.some(p => p.skills.includes('medical_lead')) ? 'Medical lead account set up' : 'Give the medical lead\'s account the "Medical lead" skill (Settings → Team accounts)')}
       </ul></section>
     <section class="panel"><div class="panel-h"><div class="t">${icon('shield-check', 20)}<h3>The standard</h3></div></div>
       <ul class="small" style="margin:0;padding-left:18px;line-height:1.7">
-        <li>Theory test: ${r.questions} questions, pass mark ${r.pass_mark}%, ${r.max_attempts} attempts then retraining</li>
-        <li>${r.supervised} supervised sessions, including ${r.first_sessions} first sessions with new clients</li>
-        <li>Practical assessment: all ${ov.checklist.length} checklist items must pass (${ov.checklist.filter(c => c.crit).length} are safety-critical)</li>
+        <li>Theory test: pass mark ${r.pass_mark}%, ${r.max_attempts} attempts then retraining</li>
+        ${Object.values(ov.tracks || {}).map(t => `<li><b>${esc(t.programme)}</b>: ${t.questions}-question test; ${t.supervised} supervised sessions including ${t.first_sessions} ${esc(t.first_label)}; practical checklist of ${t.checklist.length} items (${t.checklist.filter(c => c.crit).length} safety-critical)</li>`).join('')}
         <li>Certificates are per machine and last ${r.cert_months} months; Master Trainer course renews every ${r.master_months} months</li>
         <li>Nobody certifies, verifies, assesses or logs for themselves</li></ul></section></div>
     <section class="panel" style="margin-top:16px"><div class="panel-h"><div class="t">${icon('graduation-cap', 20)}<h3>My training</h3></div></div>
@@ -100,7 +99,7 @@ async function tCurriculum(el, ctx) {
   const { ov, me, again } = ctx;
   const { materials } = await api('/staff/academy/materials');
   const canEdit = ME_canManage(me);
-  el.innerHTML = `${ov.curricula.map(c => `<section class="panel flush" style="margin-bottom:16px"><div class="panel-h" style="padding:18px 20px 4px"><div class="t">${icon('book-open', 20)}<div><h3>Hasta EMS Trainer Programme v${esc(c.version)}</h3>
+  el.innerHTML = `${ov.curricula.map(c => `<section class="panel flush" style="margin-bottom:16px"><div class="panel-h" style="padding:18px 20px 4px"><div class="t">${icon('book-open', 20)}<div><h3>${esc(((ov.tracks || {})[c.track || 'wbems'] || {}).programme || 'Hasta EMS Trainer Programme')} v${esc(c.version)}</h3>
         <p class="small muted">${c.status === 'approved' ? `Approved by ${esc(c.approver_name)} on ${fDate(c.approved_at)}` : c.status === 'draft' ? 'Draft: training cannot start until the medical lead approves it' : 'Retired'}${c.notes ? ' · ' + esc(c.notes) : ''}</p></div></div>
         <div class="acts" style="display:flex;gap:8px">${pill(c.status === 'approved' ? 'good' : c.status === 'draft' ? 'warn' : 'closed', c.status === 'approved' ? 'Approved' : c.status === 'draft' ? 'Draft' : 'Retired')}
         ${c.status === 'draft' && me.medical_lead ? `<button class="btn sm gold" data-approve="${c.id}">${icon('check', 16)}Approve v${esc(c.version)}</button>` : ''}
@@ -108,17 +107,17 @@ async function tCurriculum(el, ctx) {
       <table class="t"><thead><tr><th>#</th><th>Module</th><th>Content</th><th>Hours</th><th>Assessed by</th><th>Materials</th></tr></thead><tbody>
       ${c.modules.map(m => { const mats = materials.filter(x => x.curriculum_id === c.id && x.module_no === m.no); return `<tr><td>${m.no}</td><td><b>${esc(m.title)}</b></td><td class="small">${esc(m.content)}</td><td class="small">${esc(m.hours)}</td><td class="small">${esc(m.assessed)}</td>
         <td class="small">${mats.map(x => `<div><a href="${esc(x.kind === 'file' ? fileUrl(x.file_key) : x.url)}" target="_blank" rel="noopener">${icon(x.kind === 'file' ? 'file-text' : 'external-link', 14)} ${esc(x.title)}</a>${x.source ? ` <span class="muted">(${esc(x.source)})</span>` : ''}</div>`).join('') || '<span class="muted">None yet</span>'}</td></tr>`; }).join('')}</tbody></table></section>`).join('')}
-    ${canEdit && !ov.curricula.some(c => c.status === 'draft') ? `<button class="btn ghost" data-newver>${icon('plus', 16)}Start a new curriculum version</button>` : ''}
+    <div style="display:flex;gap:8px;flex-wrap:wrap">${canEdit ? Object.values(ov.tracks || {}).filter(t => !ov.curricula.some(c => c.status === 'draft' && (c.track || 'wbems') === t.key)).map(t => `<button class="btn ghost" data-newver="${t.key}">${icon('plus', 16)}New version: ${esc(t.programme)}</button>`).join('') : ''}</div>
     ${!me.medical_lead ? '<p class="small muted" style="margin-top:10px">Only the medical lead can approve a curriculum. Admins and the medical lead can add materials.</p>' : ''}`;
   el.querySelectorAll('[data-approve]').forEach(b => b.addEventListener('click', () => {
     if (!confirm('Approve this curriculum? Training records opened from now on use this version, and any previous version is retired.')) return;
     busy(b, () => api(`/staff/academy/curriculum/${b.dataset.approve}/approve`, { method: 'POST', body: {} })).then(() => { toast('Curriculum approved'); again(); }).catch(() => {});
   }));
-  el.querySelector('[data-newver]')?.addEventListener('click', () => modal({
-    title: 'New curriculum version', body: `<form data-f class="stack" style="gap:12px">${field('Version', inp('version', '', 'placeholder="1.1"'))}${field('What changed', `<textarea class="in" name="notes" maxlength="300"></textarea>`)}<p class="small muted">The new version starts as a copy of the latest modules. It must be approved by the medical lead before use.</p></form>`,
+  el.querySelectorAll('[data-newver]').forEach(nb => nb.addEventListener('click', () => modal({
+    title: `New curriculum version · ${esc(ov.tracks[nb.dataset.newver].programme)}`, body: `<form data-f class="stack" style="gap:12px">${field('Version', inp('version', '', 'placeholder="1.1"'))}${field('What changed', `<textarea class="in" name="notes" maxlength="300"></textarea>`)}<p class="small muted">The new version starts as a copy of the latest modules. It must be approved by the medical lead before use.</p></form>`,
     actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Create draft</button>`,
-    onMount(m, close) { const b = m.querySelector('[data-save]'); b.addEventListener('click', () => busy(b, () => api('/staff/academy/curriculum', { method: 'POST', body: formData(m.querySelector('[data-f]')) })).then(() => { close(); again(); }).catch(() => {})); },
-  }));
+    onMount(m, close) { const b = m.querySelector('[data-save]'); b.addEventListener('click', () => busy(b, () => api('/staff/academy/curriculum', { method: 'POST', body: { ...formData(m.querySelector('[data-f]')), track: nb.dataset.newver } })).then(() => { close(); again(); }).catch(() => {})); },
+  })));
   el.querySelectorAll('[data-mat]').forEach(b => b.addEventListener('click', () => {
     const c = ov.curricula.find(x => x.id === +b.dataset.mat);
     modal({
@@ -135,12 +134,16 @@ async function tCurriculum(el, ctx) {
 const ME_canManage = me => me.role === 'admin' || me.medical_lead;
 
 /* ---------- Question bank ---------- */
+let Q_TRACK = 'wbems';
 async function tQuestions(el, ctx) {
-  const { ov, me, again } = ctx;
-  const { questions } = await api('/staff/academy/questions');
+  let { ov } = ctx; const { me, again } = ctx;
+  const all = (await api('/staff/academy/questions')).questions;
+  const T = (ov.tracks || {})[Q_TRACK] || { key: 'wbems', blueprint: ov.blueprint, areas: ov.areas, questions: ov.rules.questions, programme: 'Hasta EMS Trainer Programme' };
+  const questions = all.filter(q => (q.track || 'wbems') === T.key);
+  ov = { ...ov, blueprint: T.blueprint, areas: T.areas };
   const canEdit = ME_canManage(me);
   const count = (a, s) => questions.filter(q => q.area === a && (!s || q.status === s)).length;
-  el.innerHTML = `<section class="panel flush"><div class="panel-h" style="padding:18px 20px 4px"><div class="t">${icon('list-checks', 20)}<div><h3>Question bank</h3><p class="small muted">Each test draws ${ov.rules.questions} approved questions by area. Any edit returns a question to draft for re-approval.</p></div></div>
+  el.innerHTML = `${Object.keys(ctx.ov.tracks || {}).length > 1 ? `<div class="seg" style="margin-bottom:12px">${Object.values(ctx.ov.tracks).map(t => `<button data-qt="${t.key}" class="${t.key === T.key ? 'on' : ''}">${esc(t.programme)}</button>`).join('')}</div>` : ''}<section class="panel flush"><div class="panel-h" style="padding:18px 20px 4px"><div class="t">${icon('list-checks', 20)}<div><h3>Question bank · ${esc(T.programme)}</h3><p class="small muted">Each test draws ${T.questions} approved questions by area. Any edit returns a question to draft for re-approval.</p></div></div>
       <div class="acts" style="display:flex;gap:8px">${canEdit ? `<button class="btn sm ghost" data-newq>${icon('plus', 16)}New question</button>` : ''}${me.medical_lead ? `<button class="btn sm gold" data-approve-sel>${icon('check', 16)}Approve selected</button><button class="btn sm ghost" data-retire-sel>Retire selected</button>` : ''}</div></div>
     <table class="t"><thead><tr><th>Area</th><th class="n">Per test</th><th class="n">Approved</th><th class="n">Draft</th><th>Ready</th></tr></thead><tbody>
       ${Object.entries(ov.blueprint).map(([a, n]) => `<tr><td>${esc(ov.areas[a])}</td><td class="n">${n}</td><td class="n">${count(a, 'approved')}</td><td class="n">${count(a, 'draft')}</td><td>${count(a, 'approved') >= n ? pill('good', 'Ready') : pill('warn', `Needs ${n - count(a, 'approved')}`)}</td></tr>`).join('')}</tbody></table></section>
@@ -148,6 +151,7 @@ async function tQuestions(el, ctx) {
       <div class="rows">${questions.map(q => `<div class="row" style="align-items:flex-start">${me.medical_lead ? `<input type="checkbox" data-q="${q.id}" data-st="${q.status}" style="width:18px;height:18px;margin-top:3px;accent-color:var(--teal)">` : ''}
         <div class="grow"><b>${esc(q.question)}</b><span class="small">${q.options.map((o, i) => i === q.answer ? `<b style="color:var(--good)">✓ ${esc(o)}</b>` : esc(o)).join(' · ')}</span><span class="small muted">${esc(ov.areas[q.area])}${q.approver_name ? ` · approved by ${esc(q.approver_name)}` : ''}</span></div>
         ${pill(q.status === 'approved' ? 'good' : q.status === 'draft' ? 'warn' : 'closed', q.status[0].toUpperCase() + q.status.slice(1))}${canEdit ? `<button class="btn sm quiet icon" data-edit="${q.id}" aria-label="Edit">${icon('pencil', 16)}</button>` : ''}</div>`).join('')}</div></section>`;
+  el.querySelectorAll('[data-qt]').forEach(b => b.addEventListener('click', () => { Q_TRACK = b.dataset.qt; tQuestions(el, ctx); }));
   const picked = () => [...el.querySelectorAll('[data-q]:checked')].map(x => +x.dataset.q);
   el.querySelector('[data-all]')?.addEventListener('change', e => el.querySelectorAll('[data-q][data-st=draft]').forEach(x => { x.checked = e.target.checked; }));
   const bulk = (b, status) => { const ids = picked(); if (!ids.length) return toast('Select questions first.', true); busy(b, () => api('/staff/academy/questions/approve', { method: 'POST', body: { ids, status } })).then(r => { toast(`${r.count} question${r.count === 1 ? '' : 's'} ${status === 'retired' ? 'retired' : 'approved'}`); again(); }).catch(() => {}); };
@@ -161,7 +165,7 @@ async function tQuestions(el, ctx) {
     actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Save as draft</button>`,
     onMount(m, close) {
       const b = m.querySelector('[data-save]');
-      b.addEventListener('click', () => { const f = formData(m.querySelector('[data-f]')); const opts = [f.o0, f.o1, f.o2, f.o3]; const body = { area: f.area, question: f.question, answer: f.answer, explanation: f.explanation, options: opts.filter(Boolean) };
+      b.addEventListener('click', () => { const f = formData(m.querySelector('[data-f]')); const opts = [f.o0, f.o1, f.o2, f.o3]; const body = { area: f.area, question: f.question, answer: f.answer, explanation: f.explanation, options: opts.filter(Boolean), track: T.key };
         if (f.answer !== undefined && !opts[+f.answer]) return toast('The correct answer must have text.', true);
         busy(b, () => api(q ? `/staff/academy/questions/${q.id}` : '/staff/academy/questions', { method: q ? 'PUT' : 'POST', body })).then(() => { close(); toast('Saved as draft'); again(); }).catch(() => {}); });
     },
@@ -231,36 +235,37 @@ async function tTrainees(el, ctx) {
   const { ov, me, mName, approved, again } = ctx;
   const { records } = await api('/staff/academy/records');
   const isMaster = me.master_on.length > 0;
-  const trainees = ov.people.filter(p => p.skills.includes('trainer') && p.id !== me.id);
+  const trainees = ov.people.filter(p => ['trainer', 'doctor', 'nurse'].some(k => p.skills.includes(k)) && p.id !== me.id);
+  const anyApproved = ov.curricula.some(c => c.status === 'approved');
   const open = records.filter(r => r.status === 'in_training' || r.status === 'retraining');
   el.innerHTML = `<div class="head" style="margin-bottom:12px"><div><p class="muted" style="margin:0">${isMaster ? `You are a Master Trainer for ${esc(me.master_on.map(mName).join(', '))}.` : 'Only Master Trainers can open training, sign sessions, assess and certify.'}</p></div>
-      <div class="acts">${isMaster ? `<button class="btn gold" data-open ${approved ? '' : 'disabled title="The curriculum must be approved first"'}>${icon('plus', 16)}Open training</button>` : ''}</div></div>
+      <div class="acts">${isMaster ? `<button class="btn gold" data-open ${anyApproved ? '' : 'disabled title="The curriculum must be approved first"'}>${icon('plus', 16)}Open training</button>` : ''}</div></div>
     <section class="panel flush"><div class="rows">${open.length ? open.map(r => recordRow(r, mName, false) + (isMaster && me.master_on.includes(r.machine_type_id) && r.staff_id !== me.id ? `<div class="row" style="padding-top:0;gap:8px;flex-wrap:wrap;justify-content:flex-end">
         ${r.status === 'in_training' ? `<button class="btn sm ghost" data-log="${r.id}">${icon('calendar-check', 15)}Log supervised session</button><button class="btn sm ghost" data-prac="${r.id}">${icon('clipboard-check', 15)}Practical assessment</button>
         <button class="btn sm gold" data-cert="${r.id}" ${r.req.ready ? '' : 'disabled'}>${icon('award', 15)}Issue certificate</button>` : `<button class="btn sm gold" data-retrain="${r.id}">${icon('refresh-cw', 15)}Record retraining</button>`}</div>` : '')).join('') : `<div class="row">${emptyState('users', 'No open training.')}</div>`}</div></section>
     ${records.some(r => r.status === 'certified' || r.status === 'closed') ? `<h3 style="margin:22px 0 10px">Completed</h3><section class="panel flush"><div class="rows">${records.filter(r => r.status === 'certified' || r.status === 'closed').map(r => recordRow(r, mName, false)).join('')}</div></section>` : ''}`;
   el.querySelector('[data-open]')?.addEventListener('click', () => modal({
     title: 'Open training', body: `<form data-f class="stack" style="gap:12px">${field('Trainee', sel('staff_id', trainees.map(t => [t.id, t.name])))}${field('Machine', sel('machine_type_id', me.master_on.map(id => [id, mName(id)])))}${field('Type', sel('kind', [['initial', 'Initial certification'], ['renewal', 'Renewal']]))}
-      <p class="small muted">Uses the approved curriculum v${esc(approved && approved.version)}.</p></form>`,
+      <p class="small muted">Uses the approved curriculum for the machine's programme. EMS suits: trainees need the EMS trainer skill. Emsculpt NEO: doctors, nurses or EMS trainers who have completed BTL application training.</p></form>`,
     actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Open</button>`,
     onMount(m, close) { const s = m.querySelector('[data-save]'); s.addEventListener('click', () => busy(s, () => api('/staff/academy/records', { method: 'POST', body: formData(m.querySelector('[data-f]')) })).then(() => { close(); toast('Training opened'); again(); }).catch(() => {})); },
   }));
   el.querySelectorAll('[data-log]').forEach(b => b.addEventListener('click', () => modal({
     title: 'Log a supervised session', body: `<form data-f class="stack" style="gap:12px">${field('Session date', inp('session_date', today(), `type="date" max="${today()}"`))}${field('Booking ID', inp('appointment_id', '', 'inputmode="numeric" placeholder="Optional"'), 'links the log to an attended booking')}
-      <label class="check"><input type="checkbox" name="first_session"><span>This was the client's first EMS session</span></label>
+      <label class="check"><input type="checkbox" name="first_session"><span>This was the client's first session (first EMS session, or first treatment of a new Emsculpt NEO course)</span></label>
       ${(records.find(r => r.id === +b.dataset.log) || {}).trainee_role === 'trainee' ? '<label class="check"><input type="checkbox" name="client_consent"><span>The client agreed, before the session, to an Academy trainee working with them under my supervision</span></label>' : ''}${field('Notes', `<textarea class="in" name="notes" maxlength="300"></textarea>`)}
       <p class="small muted">You confirm you directly supervised this session. Signed in your name.</p></form>`,
     actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Sign session</button>`,
     onMount(m, close) { const s = m.querySelector('[data-save]'); s.addEventListener('click', () => busy(s, () => api(`/staff/academy/records/${b.dataset.log}/logs`, { method: 'POST', body: formData(m.querySelector('[data-f]')) })).then(() => { close(); toast('Session logged'); again(); }).catch(() => {})); },
   })));
-  el.querySelectorAll('[data-prac]').forEach(b => b.addEventListener('click', () => modal({
+  el.querySelectorAll('[data-prac]').forEach(b => b.addEventListener('click', () => { const rec = records.find(r => r.id === +b.dataset.prac) || {}; const cl = ((ov.tracks || {})[rec.track] || {}).checklist || ov.checklist; modal({
     title: 'Practical assessment', wide: true,
     body: `<p class="small muted">Tick each item the trainee did correctly. Every item must pass; items marked <b style="color:var(--alert)">Safety</b> are safety-critical.</p><form data-f class="stack" style="gap:8px">
-      ${ov.checklist.map((c, i) => `<label class="check"><input type="checkbox" name="items.${c.k}"><span>${i + 1}. ${esc(c.t)}${c.crit ? ' <b style="color:var(--alert)">Safety</b>' : ''}</span></label>`).join('')}
+      ${cl.map((c, i) => `<label class="check"><input type="checkbox" name="items.${c.k}"><span>${i + 1}. ${esc(c.t)}${c.crit ? ' <b style="color:var(--alert)">Safety</b>' : ''}</span></label>`).join('')}
       ${field('Notes', `<textarea class="in" name="notes" maxlength="500"></textarea>`)}</form>`,
     actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Record assessment</button>`,
     onMount(m, close) { const s = m.querySelector('[data-save]'); s.addEventListener('click', () => busy(s, () => api(`/staff/academy/records/${b.dataset.prac}/practical`, { method: 'POST', body: formData(m.querySelector('[data-f]')) })).then(r => { close(); toast(r.passed ? 'Practical passed' : 'Recorded: not passed. Reassess when ready.', !r.passed); again(); }).catch(() => {})); },
-  })));
+  }); }));
   el.querySelectorAll('[data-retrain]').forEach(b => b.addEventListener('click', () => modal({
     title: 'Record retraining', body: `<form data-f>${field('Retraining given', `<textarea class="in" name="notes" maxlength="300" placeholder="Areas covered and how"></textarea>`)}</form><p class="small muted">This closes the current record and opens a new one with three fresh test attempts. History is kept.</p>`,
     actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Save</button>`,

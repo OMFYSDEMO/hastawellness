@@ -124,7 +124,8 @@ export async function batchDetail(env, me, id) {
   const fbSum = {};
   for (const k of Object.keys(FEEDBACK)) { const v = fb.map(x => parse(x.ratings, {})[k]).filter(n => n >= 1); fbSum[k] = v.length ? Math.round(v.reduce((s, n) => s + n, 0) / v.length * 10) / 10 : null; }
   const rec = fb.map(x => x.recommend).filter(n => n !== null && n !== undefined);
-  const cur = await env.DB.prepare("SELECT modules FROM ems_curriculum WHERE status='approved' ORDER BY id DESC LIMIT 1").first() || await env.DB.prepare('SELECT modules FROM ems_curriculum ORDER BY id DESC LIMIT 1').first();
+  const trk = (batch.machine_type_id && ((await env.DB.prepare('SELECT track FROM ems_machine_types WHERE id=?').bind(batch.machine_type_id).first()) || {}).track) || 'wbems';
+  const cur = await env.DB.prepare("SELECT modules FROM ems_curriculum WHERE status='approved' AND track=? ORDER BY id DESC LIMIT 1").bind(trk).first() || await env.DB.prepare('SELECT modules FROM ems_curriculum WHERE track=? ORDER BY id DESC LIMIT 1').bind(trk).first();
   return OK({
     batch, roster, days: days.map(d => ({ ...d, modules: parse(d.modules, []), marks: map[d.id] || {} })), trainers,
     modules: parse(cur && cur.modules, []).map(m => ({ no: m.no, title: m.title, hours: m.hours })), taught: TAUGHT,

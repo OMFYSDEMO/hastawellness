@@ -9,6 +9,7 @@ import { PDFDocument, StandardFonts, rgb } from './vendor/pdf-lib.esm.min.js';
 import { traineeGate } from './batchrun.js';
 import qrcode from './vendor/qrcode.js';
 import { clean, nz, h } from './util.js';
+import { NEO_AREAS, NEO_BLUEPRINT, NEO_CHECKLIST, NEO_MODULES, NEO_Q } from './academy_neo.js';
 
 export const RULES = { pass_mark: 80, questions: 40, max_attempts: 3, supervised: 10, first_sessions: 3, cert_months: 12, master_months: 24, renewal_activity: 20 };
 export const BLUEPRINT = { how: 6, contra: 10, rhabdo: 6, machine: 6, session: 5, emergency: 4, protocols: 3 };
@@ -33,6 +34,21 @@ export const CHECKLIST = [
 ];
 
 // v1.0 modules (superseded before approval) are kept in the ems_curriculum table.
+
+// Tracks: each machine type belongs to one track, with its own curriculum, question bank, checklist and certificate.
+// Curriculum versions of other tracks are stored with a prefix ("neo-1.0") because ems_curriculum.version is unique.
+export const TRACKS = {
+  wbems: { key: 'wbems', programme: 'Hasta EMS Trainer Programme', cert: 'Hasta Certified EMS Trainer', role: 'trainer', questions: 40, supervised: 10, first_sessions: 3,
+    first_label: 'first EMS sessions with new clients', trainee_skills: ['trainer'], trainee_label: 'the EMS trainer skill' },
+  neo: { key: 'neo', programme: 'Hasta Emsculpt NEO Operator Programme', cert: 'Hasta Certified Emsculpt NEO Operator', role: 'operator', questions: 30, supervised: 6, first_sessions: 2,
+    first_label: 'first treatments of a new patient’s course', trainee_skills: ['doctor', 'nurse', 'trainer'], trainee_label: 'the Doctor, Nurse or EMS trainer skill' },
+};
+export const trackOf = k => TRACKS[k] || TRACKS.wbems;
+const TRACK_DATA = () => ({ wbems: { blueprint: BLUEPRINT, areas: AREAS, checklist: CHECKLIST, modules: MODULES_V11 }, neo: { blueprint: NEO_BLUEPRINT, areas: NEO_AREAS, checklist: NEO_CHECKLIST, modules: NEO_MODULES } });
+export const trackData = k => ({ ...trackOf(k), ...TRACK_DATA()[trackOf(k).key] });
+export const verLabel = v => String(v || '').replace(/^[a-z]+-/, '');
+const verStore = (track, v) => track === 'wbems' ? v : `${track}-${v}`;
+async function machineTrack(env, mtId) { const m = await env.DB.prepare('SELECT track FROM ems_machine_types WHERE id=?').bind(mtId).first(); return trackData(m && m.track); }
 
 // v1.1 (13 Nov 2026): full curriculum — handbook public/ems/academy/Hasta-EMS-Trainer-Curriculum-v1.1.pdf
 const MODULES_V11 = [
@@ -214,6 +230,9 @@ export async function ensureSeed(env) {
   if (!c.n) await env.DB.prepare("INSERT INTO ems_curriculum (version, modules, status, notes) VALUES ('1.1', ?, 'draft', 'Full curriculum (handbook v1.1). Awaiting approval in the platform by the medical lead.')").bind(JSON.stringify(MODULES_V11)).run();
   const q = await env.DB.prepare('SELECT COUNT(*) n FROM ems_questions').first();
   if (!q.n) for (const [area, question, options, answer] of Q) await env.DB.prepare('INSERT INTO ems_questions (area, question, options, answer) VALUES (?,?,?,?)').bind(area, question, JSON.stringify(options), answer).run();
+  // Emsculpt NEO track: draft curriculum and question bank for the medical lead to review and approve.
+  if (!(await env.DB.prepare("SELECT 1 FROM ems_curriculum WHERE track='neo'").first())) await env.DB.prepare("INSERT INTO ems_curriculum (version, modules, status, notes, track) VALUES ('neo-1.0', ?, 'draft', 'Emsculpt NEO Operator track: Hasta clinical governance on top of BTL application training. Awaiting approval by the medical lead.', 'neo')").bind(JSON.stringify(NEO_MODULES)).run();
+  if (!(await env.DB.prepare("SELECT 1 FROM ems_questions WHERE track='neo'").first())) await env.DB.batch(NEO_Q.map(([area, question, options, answer]) => env.DB.prepare("INSERT INTO ems_questions (area, question, options, answer, track) VALUES (?,?,?,?,'neo')").bind(area, question, JSON.stringify(options), answer)));
 }
 
 async function staffRow(env, id) {
@@ -223,7 +242,7 @@ async function staffRow(env, id) {
 }
 const isMedLead = s => s && s.skills.includes('medical_lead');
 const canVerify = (me, s) => me.role === 'admin' || isMedLead(s);
-export const approvedCurriculum = env => env.DB.prepare("SELECT * FROM ems_curriculum WHERE status='approved' ORDER BY id DESC LIMIT 1").first();
+export const approvedCurriculum = (env, track = 'wbems') => env.DB.prepare("SELECT * FROM ems_curriculum WHERE status='approved' AND track=? ORDER BY id DESC LIMIT 1").bind(trackOf(track).key).first();
 
 // A verified, in-date Level A qualification covering the machine, plus coach/doctor skill and a current Master Trainer course.
 export async function masterQual(env, staffId, machineId) {
@@ -241,12 +260,14 @@ export async function overview(env, me) {
   await ensureSeed(env);
   const s = await staffRow(env, me.id);
   const cur = await env.DB.prepare('SELECT * FROM ems_curriculum ORDER BY id DESC').all();
-  const machines = (await env.DB.prepare('SELECT id, name FROM ems_machine_types WHERE active=1 ORDER BY name').all()).results || [];
+  const machines = (await env.DB.prepare('SELECT id, name, track FROM ems_machine_types WHERE active=1 ORDER BY name').all()).results || [];
   const masterOn = [];
   for (const m of machines) if ((await masterQual(env, me.id, m.id)).ok) masterOn.push(m.id);
-  const qc = await env.DB.prepare("SELECT area, COUNT(*) n FROM ems_questions WHERE status='approved' GROUP BY area").all();
-  const approvedByArea = Object.fromEntries((qc.results || []).map(r => [r.area, r.n]));
-  const testReady = Object.entries(BLUEPRINT).every(([a, n]) => (approvedByArea[a] || 0) >= n);
+  const qc = await env.DB.prepare("SELECT track, area, COUNT(*) n FROM ems_questions WHERE status='approved' GROUP BY track, area").all();
+  const approvedByArea = Object.fromEntries((qc.results || []).filter(r => r.track === 'wbems').map(r => [r.area, r.n]));
+  const readyByTrack = {};
+  for (const k of Object.keys(TRACKS)) { const td = trackData(k); readyByTrack[k] = Object.entries(td.blueprint).every(([a, n]) => ((qc.results || []).find(r => r.track === k && r.area === a) || { n: 0 }).n >= n); }
+  const testReady = readyByTrack.wbems;
   const { results: staff } = await env.DB.prepare('SELECT id, name, role, skills, reg_no, master_course_on, master_course_by FROM ems_staff WHERE active=1 AND role <> \'trainee\' ORDER BY name').all();
   const people = [];
   for (const p of staff || []) {
@@ -257,7 +278,10 @@ export async function overview(env, me) {
   return {
     people, rules: RULES, blueprint: BLUEPRINT, areas: AREAS, checklist: CHECKLIST.map(([k, t, crit]) => ({ k, t, crit })),
     me: { id: me.id, name: me.name, role: me.role, skills: s ? s.skills : [], master_course_on: s && s.master_course_on, medical_lead: isMedLead(s), can_verify: canVerify(me, s), master_on: masterOn },
-    curricula: (cur.results || []).map(c => ({ ...c, modules: parse(c.modules, []) })), machines, test_ready: testReady, approved_by_area: approvedByArea,
+    curricula: (cur.results || []).map(c => ({ ...c, version: verLabel(c.version), modules: parse(c.modules, []) })), machines, test_ready: testReady, approved_by_area: approvedByArea,
+    ready_by_track: readyByTrack,
+    tracks: Object.fromEntries(Object.keys(TRACKS).map(k => { const td = trackData(k); return [k, { key: k, programme: td.programme, cert: td.cert, role: td.role, questions: td.questions, supervised: td.supervised, first_sessions: td.first_sessions, first_label: td.first_label,
+      blueprint: td.blueprint, areas: td.areas, checklist: td.checklist.map(([key, t, crit]) => ({ k: key, t, crit })) }]; })),
   };
 }
 
@@ -267,7 +291,7 @@ export async function approveCurriculum(env, me, id) {
   if (!isMedLead(s)) return R(403, 'Only the medical lead can approve the curriculum. Sign in with an account that has the Medical lead skill.');
   const c = await env.DB.prepare("SELECT * FROM ems_curriculum WHERE id=? AND status='draft'").bind(id).first();
   if (!c) return R(400, 'Only a draft curriculum can be approved.');
-  await env.DB.prepare("UPDATE ems_curriculum SET status='retired' WHERE status='approved'").run();
+  await env.DB.prepare("UPDATE ems_curriculum SET status='retired' WHERE status='approved' AND track=?").bind(c.track || 'wbems').run();
   await env.DB.prepare("UPDATE ems_curriculum SET status='approved', approved_by=?, approver_name=?, approved_at=? WHERE id=?").bind(me.id, s.name + (s.reg_no ? ` (Reg. ${s.reg_no})` : ''), nowIso(), id).run();
   return R(200);
 }
@@ -276,11 +300,13 @@ export async function newVersion(env, me, b) {
   if (!(me.role === 'admin' || isMedLead(s))) return R(403, 'Only an admin or the medical lead can start a new curriculum version.');
   const ver = clean(b.version, 10);
   if (!/^\d+\.\d+$/.test(ver)) return R(400, 'Enter a version like 1.1.');
-  if (await env.DB.prepare("SELECT 1 FROM ems_curriculum WHERE status='draft'").first()) return R(400, 'There is already a draft version. Approve or edit it first.');
-  const base = await env.DB.prepare('SELECT * FROM ems_curriculum ORDER BY id DESC LIMIT 1').first();
-  const mods = Array.isArray(b.modules) ? b.modules : parse(base && base.modules, MODULES_V11);
+  const track = trackOf(b.track).key;
+  if (await env.DB.prepare("SELECT 1 FROM ems_curriculum WHERE status='draft' AND track=?").bind(track).first()) return R(400, 'There is already a draft version for this programme. Approve or edit it first.');
+  if (await env.DB.prepare('SELECT 1 FROM ems_curriculum WHERE version=?').bind(verStore(track, ver)).first()) return R(400, `Version ${ver} already exists for this programme.`);
+  const base = await env.DB.prepare('SELECT * FROM ems_curriculum WHERE track=? ORDER BY id DESC LIMIT 1').bind(track).first();
+  const mods = Array.isArray(b.modules) ? b.modules : parse(base && base.modules, trackData(track).modules);
   const clean_mods = mods.map((m, i) => ({ no: i + 1, title: clean(m.title, 80), content: clean(m.content, 600), hours: clean(m.hours, 20), assessed: clean(m.assessed, 40) })).filter(m => m.title);
-  await env.DB.prepare("INSERT INTO ems_curriculum (version, modules, status, notes) VALUES (?,?,'draft',?)").bind(ver, JSON.stringify(clean_mods), nz(clean(b.notes, 300))).run();
+  await env.DB.prepare("INSERT INTO ems_curriculum (version, modules, status, notes, track) VALUES (?,?,'draft',?,?)").bind(verStore(track, ver), JSON.stringify(clean_mods), nz(clean(b.notes, 300)), track).run();
   return R(200);
 }
 export async function listMaterials(env) {
@@ -303,19 +329,21 @@ export async function addMaterial(env, me, b) {
 /* ---------------- question bank ---------------- */
 export async function listQuestions(env) {
   await ensureSeed(env);
-  const { results } = await env.DB.prepare('SELECT * FROM ems_questions ORDER BY area, id').all();
+  const { results } = await env.DB.prepare('SELECT * FROM ems_questions ORDER BY track, area, id').all();
   return (results || []).map(q => ({ ...q, options: parse(q.options, []) }));
 }
 export async function saveQuestion(env, me, id, b) {
   const s = await staffRow(env, me.id);
   if (!(me.role === 'admin' || isMedLead(s))) return R(403, 'Only an admin or the medical lead can edit questions.');
-  const area = AREAS[b.area] ? b.area : null, question = clean(b.question, 300);
+  const old = id ? await env.DB.prepare('SELECT track FROM ems_questions WHERE id=?').bind(id).first() : null;
+  const track = trackOf(old ? old.track : b.track).key, areas = trackData(track).areas;
+  const area = areas[b.area] ? b.area : null, question = clean(b.question, 300);
   const opts = (Array.isArray(b.options) ? b.options : []).map(o => clean(o, 200)).filter(Boolean);
   const answer = parseInt(b.answer, 10);
   if (!area || question.length < 10 || opts.length < 3 || !(answer >= 0 && answer < opts.length)) return R(400, 'Enter the area, the question, at least three options and the correct answer.');
   // Any edit returns the question to draft so the medical lead re-approves it.
   if (id) await env.DB.prepare("UPDATE ems_questions SET area=?, question=?, options=?, answer=?, explanation=?, status='draft', approved_by=NULL, approver_name=NULL, approved_at=NULL WHERE id=?").bind(area, question, JSON.stringify(opts), answer, nz(clean(b.explanation, 300)), id).run();
-  else await env.DB.prepare('INSERT INTO ems_questions (area, question, options, answer, explanation) VALUES (?,?,?,?,?)').bind(area, question, JSON.stringify(opts), answer, nz(clean(b.explanation, 300))).run();
+  else await env.DB.prepare('INSERT INTO ems_questions (area, question, options, answer, explanation, track) VALUES (?,?,?,?,?,?)').bind(area, question, JSON.stringify(opts), answer, nz(clean(b.explanation, 300)), track).run();
   return R(200);
 }
 export async function approveQuestions(env, me, ids, status = 'approved') {
@@ -391,8 +419,9 @@ export async function recordState(env, r) {
   const passedTest = submitted.find(a => a.passed);
   const lastPractical = practicals[practicals.length - 1];
   const activity = (await env.DB.prepare(`SELECT COUNT(*) n FROM ems_appointments a JOIN ems_devices d ON d.id=a.device_id WHERE a.trainer_id=? AND d.machine_type_id=? AND a.status='attended' AND substr(a.start_at,1,10) >= date('now','-365 days')`).bind(r.staff_id, r.machine_type_id).first()).n;
-  const renewalOk = r.kind === 'renewal' && activity >= RULES.renewal_activity;
-  const needLogs = renewalOk ? 1 : RULES.supervised, needFirst = renewalOk ? 0 : RULES.first_sessions;
+  const td = await machineTrack(env, r.machine_type_id);
+  const renewalOk = r.kind === 'renewal' && td.key === 'wbems' && activity >= RULES.renewal_activity;
+  const needLogs = renewalOk ? 1 : td.supervised, needFirst = renewalOk ? 0 : td.first_sessions;
   const firsts = logs.filter(l => l.first_session).length;
   const req = {
     test: { done: !!passedTest, score: passedTest ? passedTest.score : (submitted.length ? submitted[submitted.length - 1].score : null), attempts: submitted.length, left: Math.max(0, RULES.max_attempts - submitted.length) },
@@ -401,14 +430,14 @@ export async function recordState(env, r) {
     renewal: r.kind === 'renewal' ? { activity, reduced: renewalOk } : null,
   };
   req.ready = req.test.done && req.logs.done && req.practical.done;
-  return { ...r, attempts, logs, practicals: practicals.map(p => ({ ...p, items: parse(p.items, {}) })), req };
+  return { ...r, track: td.key, attempts, logs, practicals: practicals.map(p => ({ ...p, items: parse(p.items, {}) })), req };
 }
 export async function listRecords(env, me, all) {
-  const { results } = await env.DB.prepare(`SELECT r.*, s.name trainee_name, s.role trainee_role, m.name machine_name, c.version curriculum_version FROM ems_training_records r
+  const { results } = await env.DB.prepare(`SELECT r.*, s.name trainee_name, s.role trainee_role, m.name machine_name, m.track machine_track, c.version curriculum_version FROM ems_training_records r
     JOIN ems_staff s ON s.id=r.staff_id JOIN ems_machine_types m ON m.id=r.machine_type_id JOIN ems_curriculum c ON c.id=r.curriculum_id
     ${all ? '' : 'WHERE r.staff_id=?'} ORDER BY r.status, r.id DESC`).bind(...(all ? [] : [me.id])).all();
   const out = [];
-  for (const r of results || []) out.push(await recordState(env, r));
+  for (const r of results || []) out.push({ ...(await recordState(env, r)), curriculum_version: verLabel(r.curriculum_version) });
   return out;
 }
 export async function openRecord(env, me, b) {
@@ -417,9 +446,10 @@ export async function openRecord(env, me, b) {
   if (!mq.ok) return R(403, 'Only a Master Trainer qualified for this machine can open training. ' + mq.reason);
   if (staffId === me.id) return R(400, 'You cannot open training for yourself.');
   const t = await staffRow(env, staffId);
-  if (!t || !t.active || !t.skills.includes('trainer')) return R(400, 'The trainee must be an active team member with the EMS trainer skill.');
-  const cur = await approvedCurriculum(env);
-  if (!cur) return R(400, 'No approved curriculum yet. The medical lead must approve the curriculum first.');
+  const td = await machineTrack(env, mt);
+  if (!t || !t.active || !td.trainee_skills.some(k => t.skills.includes(k))) return R(400, `The trainee must be an active team member with ${td.trainee_label}.`);
+  const cur = await approvedCurriculum(env, td.key);
+  if (!cur) return R(400, `No approved ${td.programme} curriculum yet. The medical lead must approve it first.`);
   if (await env.DB.prepare("SELECT 1 FROM ems_training_records WHERE staff_id=? AND machine_type_id=? AND status IN ('in_training','retraining')").bind(staffId, mt).first()) return R(400, 'This trainee already has open training for this machine.');
   const kind = b.kind === 'renewal' ? 'renewal' : 'initial';
   if (kind === 'renewal' && !(await env.DB.prepare("SELECT 1 FROM ems_certifications WHERE staff_id=? AND machine_type_id=? AND code IS NOT NULL").bind(staffId, mt).first())) return R(400, 'Renewal needs a previous Academy certificate for this machine. Open initial training instead.');
@@ -447,8 +477,9 @@ export async function startTest(env, me, recordId) {
   if (open) ids = parse((await env.DB.prepare('SELECT question_ids FROM ems_test_attempts WHERE id=?').bind(open.id).first()).question_ids, []);
   else {
     ids = [];
-    for (const [area, n] of Object.entries(BLUEPRINT)) {
-      const { results } = await env.DB.prepare("SELECT id FROM ems_questions WHERE status='approved' AND area=? ORDER BY random() LIMIT ?").bind(area, n).all();
+    const td = await machineTrack(env, r.machine_type_id);
+    for (const [area, n] of Object.entries(td.blueprint)) {
+      const { results } = await env.DB.prepare("SELECT id FROM ems_questions WHERE status='approved' AND track=? AND area=? ORDER BY random() LIMIT ?").bind(td.key, area, n).all();
       if ((results || []).length < n) return R(400, 'The question bank is not ready. The medical lead must approve enough questions in every area.');
       ids.push(...results.map(x => x.id));
     }
@@ -516,11 +547,11 @@ export async function addPractical(env, me, recordId, b) {
   if (r.staff_id === me.id) return R(403, 'You cannot assess yourself.');
   const mq = await masterQual(env, me.id, r.machine_type_id);
   if (!mq.ok) return R(403, 'Only a Master Trainer qualified for this machine can assess. ' + mq.reason);
-  const items = {};
-  for (const [k] of CHECKLIST) items[k] = b.items && b.items[k] === true;
+  const items = {}, checklist = (await machineTrack(env, r.machine_type_id)).checklist;
+  for (const [k] of checklist) items[k] = b.items && b.items[k] === true;
   const passed = Object.values(items).every(Boolean) ? 1 : 0;
   await env.DB.prepare('INSERT INTO ems_practicals (record_id, items, passed, notes, assessor_id, assessor_name) VALUES (?,?,?,?,?,?)').bind(recordId, JSON.stringify(items), passed, nz(clean(b.notes, 500)), me.id, mq.staff.name).run();
-  const failedCrit = CHECKLIST.filter(([k, , crit]) => crit && !items[k]).map(([, t]) => t);
+  const failedCrit = checklist.filter(([k, , crit]) => crit && !items[k]).map(([, t]) => t);
   return R(200, null, { passed: !!passed, failed_critical: failedCrit });
 }
 
@@ -553,7 +584,7 @@ export async function certifyRecord(env, me, recordId) {
   const role = mq.staff.skills.includes('doctor') ? 'Doctor' : 'Wellness coach';
   await env.DB.prepare(`INSERT INTO ems_certifications (staff_id, machine_type_id, certified_by, certifier_name, certifier_role, issued_on, valid_until, notes, status, code, record_id, curriculum_version, theory_score, sessions_logged, practical_on, qual_id)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(r.staff_id, r.machine_type_id, me.id, mq.staff.name + (role === 'Doctor' && mq.staff.reg_no ? ` (Reg. ${mq.staff.reg_no})` : ''), role, issued, until,
-    `Hasta EMS Academy ${r.kind === 'renewal' ? 'renewal' : 'certification'} under curriculum v${cur.version}`, needsCounter ? 'pending' : 'active', code, r.id, cur.version, st.req.test.score, st.req.logs.count, st.req.practical.last.at.slice(0, 10), mq.qual.id).run();
+    `${(await machineTrack(env, r.machine_type_id)).programme} ${r.kind === 'renewal' ? 'renewal' : 'certification'} under curriculum v${verLabel(cur.version)}`, needsCounter ? 'pending' : 'active', code, r.id, verLabel(cur.version), st.req.test.score, st.req.logs.count, st.req.practical.last.at.slice(0, 10), mq.qual.id).run();
   await env.DB.prepare("UPDATE ems_training_records SET status='certified' WHERE id=?").bind(recordId).run();
   return R(200, null, { code, pending: needsCounter });
 }
@@ -569,7 +600,7 @@ export async function countersign(env, me, certId) {
 
 /* ---------------- certificate PDF & public verification ---------------- */
 export async function certDetail(env, where, bind) {
-  return env.DB.prepare(`SELECT c.*, s.name trainer_name, m.name machine_name, m.category machine_category, q.issuer qual_issuer, q.certificate_no qual_no
+  return env.DB.prepare(`SELECT c.*, s.name trainer_name, m.name machine_name, m.category machine_category, m.track machine_track, q.issuer qual_issuer, q.certificate_no qual_no
     FROM ems_certifications c JOIN ems_staff s ON s.id=c.staff_id JOIN ems_machine_types m ON m.id=c.machine_type_id LEFT JOIN ems_external_quals q ON q.id=c.qual_id WHERE ${where}`).bind(bind).first();
 }
 const statusOf = c => c.status === 'revoked' ? 'Revoked' : c.status === 'pending' ? 'Awaiting countersignature' : c.valid_until < today() ? 'Expired' : 'Valid';
@@ -582,7 +613,8 @@ export async function certificatePdf(env, request, c) {
   const url = new URL(request.url);
   const link = `${siteOrigin(url)}/verify/${c.code}`;
   const pdf = await PDFDocument.create();
-  pdf.setTitle(`Hasta Certified EMS Trainer — ${safe(c.trainer_name)}`);
+  const td = trackOf(c.machine_track);
+  pdf.setTitle(`${td.cert} — ${safe(c.trainer_name)}`);
   const page = pdf.addPage([841.89, 595.28]);
   const W = 841.89, H = 595.28;
   const reg = await pdf.embedFont(StandardFonts.Helvetica), bold = await pdf.embedFont(StandardFonts.HelveticaBold);
@@ -596,16 +628,16 @@ export async function certificatePdf(env, request, c) {
     if (res.ok) { const img = await pdf.embedJpg(new Uint8Array(await res.arrayBuffer())); const s = 46 / img.height; page.drawImage(img, { x: 60, y: H - 100, width: img.width * s, height: 46 }); }
   } catch { /* logo optional */ }
   const right = (t, y, size, font, color) => page.drawText(safe(t), { x: W - 60 - font.widthOfTextAtSize(safe(t), size), y, size, font, color });
-  right('Hasta EMS Academy', H - 66, 12, bold, teal);
+  right(td.key === 'wbems' ? 'Hasta EMS Academy' : 'Hasta Academy', H - 66, 12, bold, teal);
   right('A venture of HASWEL CARE Private Limited', H - 82, 9, reg, muted);
   const centre = (t, y, size, font, color) => page.drawText(safe(t), { x: (W - font.widthOfTextAtSize(safe(t), size)) / 2, y, size, font, color });
   centre('This certifies that', H - 160, 12, reg, muted);
   centre(c.trainer_name, H - 200, 30, bold, ink);
-  centre('is a Hasta Certified EMS Trainer for', H - 232, 12, reg, muted);
+  centre(`is a ${td.cert} for`, H - 232, 12, reg, muted);
   centre(`${c.machine_name} (${c.machine_category})`, H - 262, 18, bold, teal);
   centre(`Valid from ${longDay(c.issued_on)} to ${longDay(c.valid_until)}`, H - 290, 11, reg, ink);
   const rows = [
-    ['Certificate ID', c.code], ['Curriculum', `Hasta EMS Trainer Programme v${c.curriculum_version}`],
+    ['Certificate ID', c.code], ['Curriculum', `${td.programme} v${c.curriculum_version}`],
     ['Theory test', `${c.theory_score}%`], ['Supervised sessions', String(c.sessions_logged)], ['Practical assessment', longDay(c.practical_on)],
   ];
   let y = 210;
@@ -633,10 +665,10 @@ export async function verifyPage(env, url) {
   const st = c ? statusOf(c) : null;
   const colour = st === 'Valid' ? '#2f7d58' : '#a33b2c';
   const body = !code ? '' : c ? `<div class="res"><div class="st" style="background:${colour}">${h(st)}</div>
-      <dl><dt>Certificate ID</dt><dd>${h(c.code)}</dd><dt>Trainer</dt><dd><b>${h(c.trainer_name)}</b></dd><dt>Certified for</dt><dd>${h(c.machine_name)} (${h(c.machine_category)})</dd>
+      <dl><dt>Certificate ID</dt><dd>${h(c.code)}</dd><dt>${c.machine_track === 'neo' ? 'Operator' : 'Trainer'}</dt><dd><b>${h(c.trainer_name)}</b></dd><dt>Certified for</dt><dd>${h(c.machine_name)} (${h(c.machine_category)})</dd>
       <dt>Valid</dt><dd>${h(longDay(c.issued_on))} to ${h(longDay(c.valid_until))}</dd><dt>Certified by</dt><dd>${h(c.certifier_name)}, Hasta Master Trainer (${h(c.certifier_role)})${c.qual_issuer ? `<br><span>qualified by ${h(c.qual_issuer)}</span>` : ''}</dd>
-      ${c.countersigner_name ? `<dt>Countersigned by</dt><dd>${h(c.countersigner_name)}</dd>` : ''}<dt>Curriculum</dt><dd>Hasta EMS Trainer Programme v${h(c.curriculum_version)}</dd></dl>
-      ${st !== 'Valid' ? '<p class="warn">This trainer must not deliver EMS sessions on this machine under this certificate.</p>' : ''}</div>`
+      ${c.countersigner_name ? `<dt>Countersigned by</dt><dd>${h(c.countersigner_name)}</dd>` : ''}<dt>Curriculum</dt><dd>${h(trackOf(c.machine_track).programme)} v${h(c.curriculum_version)}</dd></dl>
+      ${st !== 'Valid' ? `<p class="warn">This ${trackOf(c.machine_track).role} must not deliver sessions on this machine under this certificate.</p>` : ''}</div>`
     : `<div class="res"><div class="st" style="background:#a33b2c">Not found</div><p>No Hasta certificate has this ID. Check it was typed exactly as printed. If you were shown a certificate with this ID, please tell us on +91 97784 58883.</p></div>`;
   return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
 <title>Verify a Hasta EMS trainer certificate</title><link rel="icon" href="/favicon.ico">

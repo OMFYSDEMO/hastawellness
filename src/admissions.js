@@ -18,6 +18,7 @@ import { createInvoiceWithLines, ACADEMY_ITEM } from './clinic.js';
 import { audit } from './hr.js';
 import { hashSecret } from './ems.js';
 import { approvedCurriculum, listRecords, RULES, ensureSeed } from './academy.js';
+const trackOfMachine = async (env, id) => ((await env.DB.prepare('SELECT track FROM ems_machine_types WHERE id=?').bind(id).first()) || {}).track || 'wbems';
 
 const R = (s, e, x) => [s, e, x];
 const OK = x => [200, null, x];
@@ -84,7 +85,7 @@ export async function academyPage(env, url) {
   if (path === '/academy/status' || path === '/academy/status/') return statusPage(env, url);
   if (path !== '/academy/') return page(url, 'Page not found | Hasta EMS Academy', '', path, '<div class="wrap" style="padding:80px 0"><h1>Page not found</h1><p><a href="/academy/">EMS Trainer Programme</a></p></div>');
   await ensureSeed(env);
-  const [s, cur, batches] = await Promise.all([settingsOf(env), approvedCurriculum(env).then(c => c || env.DB.prepare('SELECT * FROM ems_curriculum ORDER BY id DESC LIMIT 1').first()), batchesWithSeats(env, "WHERE b.status IN ('open','closed') AND b.start_date >= ? AND (b.internal=0 OR b.id=?)", today(), parseInt(url.searchParams.get('batch'), 10) || 0)]);
+  const [s, cur, batches] = await Promise.all([settingsOf(env), approvedCurriculum(env).then(c => c || env.DB.prepare("SELECT * FROM ems_curriculum WHERE track='wbems' ORDER BY id DESC LIMIT 1").first()), batchesWithSeats(env, "WHERE b.status IN ('open','closed') AND b.start_date >= ? AND (b.internal=0 OR b.id=?)", today(), parseInt(url.searchParams.get('batch'), 10) || 0)]);
   const mods = parse(cur && cur.modules, []);
   const open = batches.filter(openForApply);
   const applied = url.searchParams.get('applied'), err = url.searchParams.get('error');
@@ -456,7 +457,7 @@ export async function act(env, me, id, action, b) {
     const pw = tempPassword();
     const sid = (await env.DB.prepare("INSERT INTO ems_staff (name, username, role, pass_hash, skills, apps, reg_no) VALUES (?,?,'trainee',?,'[\"trainer\"]','[\"ems\"]',?)").bind(a.name, username, await hashSecret(pw), nz(a.registration_no)).run()).meta.last_row_id;
     let recordId = null, recNote = '';
-    const cur = await approvedCurriculum(env);
+    const cur = batch.machine_type_id ? await approvedCurriculum(env, await trackOfMachine(env, batch.machine_type_id)) : null;
     if (cur && batch.machine_type_id) recordId = (await env.DB.prepare("INSERT INTO ems_training_records (staff_id, machine_type_id, curriculum_id, kind, opened_by) VALUES (?,?,?,'initial',?)").bind(sid, batch.machine_type_id, cur.id, me.id).run()).meta.last_row_id;
     else recNote = cur ? ' — training record not opened: the batch has no machine' : ' — training record opens when the medical lead approves the curriculum';
     await set('enrolled', `Enrolled — login ${username}${paid ? '' : `; fee not yet paid (admin: ${waive})`}${recNote}`, { staff_id: sid, record_id: recordId, fee_waived_reason: paid ? null : waive });
@@ -464,9 +465,9 @@ export async function act(env, me, id, action, b) {
   }
   if (action === 'open-record') {
     if (a.status !== 'enrolled' || !a.staff_id || a.record_id) return R(400, 'Nothing to open.');
-    const cur = await approvedCurriculum(env);
-    if (!cur) return R(400, 'The medical lead must approve the curriculum first.');
     if (!batch.machine_type_id) return R(400, 'Set the batch machine first.');
+    const cur = await approvedCurriculum(env, await trackOfMachine(env, batch.machine_type_id));
+    if (!cur) return R(400, 'The medical lead must approve the curriculum first.');
     const rid = (await env.DB.prepare("INSERT INTO ems_training_records (staff_id, machine_type_id, curriculum_id, kind, opened_by) VALUES (?,?,?,'initial',?)").bind(a.staff_id, batch.machine_type_id, cur.id, me.id).run()).meta.last_row_id;
     await env.DB.prepare('UPDATE ems_academy_applications SET record_id=? WHERE id=?').bind(rid, id).run();
     await event(env, id, 'Training record opened', null, me.name);

@@ -5,7 +5,7 @@ import {
   includesText, PROGRAMME_LABEL, ADM_LABEL, admState, admPill, admSteps, letterBox, screeningForm, readScreening, sigPad,
   toIn, cmIn, ftIn, lenField, wireLen, lenToCm, journeyPanel, photoPanel, wirePhotoPanel, progressCardLinks } from './core.js?v=15';
 import { bodyComp, latestMerged, nutritionTargets, suggestDiets, defaultAim, TAPE, BIA, ACTIVITY, AIMS, FOOD_PREF } from './body.js?v=1';
-import { viewAcademy } from './academy.js?v=18';
+import { viewAcademy } from './academy.js?v=19';
 import { viewBooth } from './booth.js?v=3';
 import { leadFollowModal, fuSummary } from './leadfu.js?v=1';
 
