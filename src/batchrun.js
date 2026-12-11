@@ -20,7 +20,9 @@ const isDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '');
 const isTime = s => /^\d{2}:\d{2}$/.test(s || '');
 const parse = (s, f) => { try { return s ? JSON.parse(s) : f; } catch { return f; } };
 const longDay = d => d ? new Date(d.slice(0, 10) + 'T00:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }) : '';
-export const TAUGHT = 10;                 // modules 1–10 are signed off; module 11 is the supervised-practice log
+export const TAUGHT = 10;                 // EMS suits: modules 1–10 are signed off; module 11 is the supervised-practice log
+// Body sculpting (EMSzero Neo, track 'neo'): all 7 modules are taught and signed off.
+export const taughtFor = async (env, batchId) => { const r = await env.DB.prepare('SELECT m.track FROM ems_academy_batches b LEFT JOIN ems_machine_types m ON m.id=b.machine_type_id WHERE b.id=?').bind(batchId).first(); return r && r.track === 'neo' ? 7 : TAUGHT; };
 const ROSTER = ['offered', 'enrolled', 'completed', 'withdrawn'];
 const ATT = ['present', 'late', 'absent', 'excused'];
 export const FEEDBACK = { content: 'Course content', trainers: 'Trainers', practice: 'Supervised practice', materials: 'Study materials', organisation: 'Organisation and timing', overall: 'Overall' };
@@ -62,7 +64,8 @@ export async function traineeGate(env, recordId) {
   for (const m of marks) (map[m.day_id] = map[m.day_id] || {})[m.application_id] = m.status;
   const att = attendanceOf(a.id, days, map);
   const missingModules = [];
-  for (let n = 1; n <= TAUGHT; n++) if (!signed.includes(n)) missingModules.push(n);
+  const taught = await taughtFor(env, a.batch_id);
+  for (let n = 1; n <= taught; n++) if (!signed.includes(n)) missingModules.push(n);
   return { modules: missingModules, attendance: att, min: a.min_attendance, attendanceOk: att.pct === null || att.pct >= a.min_attendance, bls: a.bls_status === 'verified' };
 }
 
@@ -83,7 +86,7 @@ export async function batchDetail(env, me, id) {
   ]);
   const map = {};
   for (const m of marks) (map[m.day_id] = map[m.day_id] || {})[m.application_id] = m.status;
-  const roster = [];
+  const roster = [], TAUGHT_B = await taughtFor(env, id);
   for (const a of apps) {
     const inv = parse(a.invoice, null);
     const row = { id: a.id, app_no: a.app_no, name: a.name, phone: a.phone, status: a.status, bls: a.bls, bls_status: a.bls_status, bls_doc: !!parse(a.docs, {}).bls, offer_expires: a.offer_expires,
@@ -109,7 +112,7 @@ export async function batchDetail(env, me, id) {
       if (row.bls_status !== 'verified') f.push(row.bls_status === 'pending' ? 'BLS certificate to check' : row.bls_status === 'rejected' ? 'BLS certificate rejected' : 'No BLS certificate yet');
       if (row.attendance.pct !== null && row.attendance.pct < batch.min_attendance) f.push(`Attendance ${row.attendance.pct}% (min ${batch.min_attendance}%)`);
       if (row.attendance.unmarked) f.push(`${row.attendance.unmarked} day(s) not marked`);
-      const taughtSoFar = new Set(days.filter(d => d.day_date < today()).flatMap(d => parse(d.modules, [])).filter(n => n <= TAUGHT));
+      const taughtSoFar = new Set(days.filter(d => d.day_date < today()).flatMap(d => parse(d.modules, [])).filter(n => n <= TAUGHT_B));
       const behind = [...taughtSoFar].filter(n => !row.modules.some(m => m.module_no === n));
       if (behind.length) f.push(`Modules taught but not signed: ${behind.sort((x, y) => x - y).join(', ')}`);
       if (row.record && row.record.status === 'retraining') f.push('Failed the test 3 times — retraining needed');
@@ -129,7 +132,7 @@ export async function batchDetail(env, me, id) {
   const cur = await env.DB.prepare("SELECT modules FROM ems_curriculum WHERE status='approved' AND track=? ORDER BY id DESC LIMIT 1").bind(trk).first() || await env.DB.prepare('SELECT modules FROM ems_curriculum WHERE track=? ORDER BY id DESC LIMIT 1').bind(trk).first();
   return OK({
     batch, roster, days: days.map(d => ({ ...d, modules: parse(d.modules, []), marks: map[d.id] || {} })), trainers,
-    modules: parse(cur && cur.modules, []).map(m => ({ no: m.no, title: m.title, hours: m.hours })), taught: TAUGHT,
+    modules: parse(cur && cur.modules, []).map(m => ({ no: m.no, title: m.title, hours: m.hours })), taught: TAUGHT_B,
     feedback: { count: fb.length, averages: fbSum, labels: FEEDBACK, recommend: rec.length ? Math.round(rec.reduce((s, n) => s + n, 0) / rec.length * 10) / 10 : null,
       comments: fb.map(x => ({ name: (apps.find(a => a.id === x.application_id) || {}).name, best: x.best, improve: x.improve, recommend: x.recommend })) },
     messages: msgs, can_teach: await mayTeach(env, me, batch), can_sign: !!batch.machine_type_id && (await masterQual(env, me.id, batch.machine_type_id)).ok, can_manage: isMgr(me),
@@ -213,7 +216,8 @@ export async function signModule(env, me, batchId, b) {
   if (a.staff_id === me.id) return R(403, 'You cannot sign off your own modules.');
   const rec = await env.DB.prepare('SELECT status FROM ems_training_records WHERE id=?').bind(a.record_id).first();
   if (!rec || !['in_training', 'retraining'].includes(rec.status)) return R(400, 'This training record is closed.');
-  const nos = (Array.isArray(b.modules) ? b.modules : [b.module_no]).map(n => parseInt(n, 10)).filter(n => n >= 1 && n <= TAUGHT);
+  const taughtN = await taughtFor(env, batchId);
+  const nos = (Array.isArray(b.modules) ? b.modules : [b.module_no]).map(n => parseInt(n, 10)).filter(n => n >= 1 && n <= taughtN);
   if (!nos.length) return R(400, 'Choose the module.');
   const stmts = nos.map(n => b.done === false
     ? env.DB.prepare('DELETE FROM ems_academy_module_signoffs WHERE record_id=? AND module_no=?').bind(a.record_id, n)
@@ -375,7 +379,7 @@ export async function traineeExtras(env, me) {
   if (a.record_id) testDone = !!(await env.DB.prepare('SELECT 1 FROM ems_test_attempts WHERE record_id=? AND passed=1').bind(a.record_id).first());
   return {
     timetable: days.map(d => ({ ...d, modules: parse(d.modules, []), mark: (map[d.id] || {})[a.id] || null })),
-    attendance: attendanceOf(a.id, days, map), min_attendance: a.min_attendance, signed, taught: TAUGHT,
+    attendance: attendanceOf(a.id, days, map), min_attendance: a.min_attendance, signed, taught: await taughtFor(env, a.batch_id),
     bls: { status: a.bls_status, expiry: a.bls_expiry }, gate,
     feedback: { done: !!fb, open: !fb && (testDone || a.status === 'completed' || a.batch_status === 'completed' || (a.end_date && a.end_date <= today())), labels: FEEDBACK },
   };
