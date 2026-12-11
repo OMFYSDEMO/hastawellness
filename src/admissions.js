@@ -431,7 +431,8 @@ export async function act(env, me, id, action, b) {
     }
     const item = await env.DB.prepare('SELECT * FROM cl_items WHERE code=?').bind(ACADEMY_ITEM).first();
     if (!item) return R(500, 'The Academy course-fee item is missing from the clinic catalogue.');
-    const label = `EMS Trainer Programme — ${batch.code}, starts ${batch.start_date.split('-').reverse().join('-')}`;
+    const progName = (await trackOfMachine(env, batch.machine_type_id)) === 'neo' ? 'Body Sculpting Operator Programme' : 'EMS Trainer Programme';
+    const label = `${progName} — ${batch.code}, starts ${batch.start_date.split('-').reverse().join('-')}`;
     const r = await createInvoiceWithLines(env, me, pid, [{ item_id: item.id, qty: 1, unit_price: batch.fee, label }], null, { id: me.id, name: me.name });
     if (r[0] !== 200) return r;
     await env.DB.prepare('UPDATE cl_invoices SET notes=? WHERE id=?').bind(`EMS Academy ${a.app_no} — offer made by ${me.name}. Finalise and take payment here; the seat is confirmed once paid.`, r[2].id).run();
