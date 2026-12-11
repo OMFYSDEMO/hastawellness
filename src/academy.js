@@ -36,11 +36,12 @@ export const CHECKLIST = [
 // v1.0 modules (superseded before approval) are kept in the ems_curriculum table.
 
 // Tracks: each machine type belongs to one track, with its own curriculum, question bank, checklist and certificate.
+// 'neo' = the EMSzero Neo electromagnetic + RF body sculpting machine.
 // Curriculum versions of other tracks are stored with a prefix ("neo-1.0") because ems_curriculum.version is unique.
 export const TRACKS = {
   wbems: { key: 'wbems', programme: 'Hasta EMS Trainer Programme', cert: 'Hasta Certified EMS Trainer', role: 'trainer', questions: 40, supervised: 10, first_sessions: 3,
     first_label: 'first EMS sessions with new clients', trainee_skills: ['trainer'], trainee_label: 'the EMS trainer skill' },
-  neo: { key: 'neo', programme: 'Hasta Emsculpt NEO Operator Programme', cert: 'Hasta Certified Emsculpt NEO Operator', role: 'operator', questions: 30, supervised: 6, first_sessions: 2,
+  neo: { key: 'neo', programme: 'Hasta Body Sculpting Operator Programme', cert: 'Hasta Certified Body Sculpting Operator', role: 'operator', questions: 30, supervised: 6, first_sessions: 2,
     first_label: 'first treatments of a new patient’s course', trainee_skills: ['doctor', 'nurse', 'trainer'], trainee_label: 'the Doctor, Nurse or EMS trainer skill' },
 };
 export const trackOf = k => TRACKS[k] || TRACKS.wbems;
@@ -230,8 +231,8 @@ export async function ensureSeed(env) {
   if (!c.n) await env.DB.prepare("INSERT INTO ems_curriculum (version, modules, status, notes) VALUES ('1.1', ?, 'draft', 'Full curriculum (handbook v1.1). Awaiting approval in the platform by the medical lead.')").bind(JSON.stringify(MODULES_V11)).run();
   const q = await env.DB.prepare('SELECT COUNT(*) n FROM ems_questions').first();
   if (!q.n) for (const [area, question, options, answer] of Q) await env.DB.prepare('INSERT INTO ems_questions (area, question, options, answer) VALUES (?,?,?,?)').bind(area, question, JSON.stringify(options), answer).run();
-  // Emsculpt NEO track: draft curriculum and question bank for the medical lead to review and approve.
-  if (!(await env.DB.prepare("SELECT 1 FROM ems_curriculum WHERE track='neo'").first())) await env.DB.prepare("INSERT INTO ems_curriculum (version, modules, status, notes, track) VALUES ('neo-1.0', ?, 'draft', 'Emsculpt NEO Operator track: Hasta clinical governance on top of BTL application training. Awaiting approval by the medical lead.', 'neo')").bind(JSON.stringify(NEO_MODULES)).run();
+  // Body sculpting (EMSzero Neo) track: draft curriculum and question bank for the medical lead to review and approve.
+  if (!(await env.DB.prepare("SELECT 1 FROM ems_curriculum WHERE track='neo'").first())) await env.DB.prepare("INSERT INTO ems_curriculum (version, modules, status, notes, track) VALUES ('neo-1.0', ?, 'draft', 'Body Sculpting Operator track (EMSzero Neo, electromagnetic + RF): Hasta clinical governance on top of device training. Awaiting approval by the medical lead.', 'neo')").bind(JSON.stringify(NEO_MODULES)).run();
   if (!(await env.DB.prepare("SELECT 1 FROM ems_questions WHERE track='neo'").first())) await env.DB.batch(NEO_Q.map(([area, question, options, answer]) => env.DB.prepare("INSERT INTO ems_questions (area, question, options, answer, track) VALUES (?,?,?,?,'neo')").bind(area, question, JSON.stringify(options), answer)));
 }
 

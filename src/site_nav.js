@@ -29,8 +29,8 @@ export const NAV_LINKS = [
     "EMS & weight management"
   ],
   [
-    "/emsculpt-neo-trivandrum/",
-    "Emsculpt NEO"
+    "/body-sculpting-trivandrum/",
+    "Body sculpting"
   ],
   [
     "/careers/",

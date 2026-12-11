@@ -24,7 +24,7 @@ export async function viewAcademy(MAIN, ME, MACHINES, tab = 'overview', go) {
   const approved = ov.curricula.find(c => c.status === 'approved' && (c.track || 'wbems') === 'wbems') || ov.curricula.find(c => c.status === 'approved');
   const mgr = ME.role === 'admin' || ME.role === 'manager';
   const tabs = TABS.concat(mgr || me.master_on.length ? [['batches', 'calendar-days', 'Batches']] : [], mgr ? [['admissions', 'user-plus', 'Admissions']] : []);
-  MAIN.innerHTML = `<div class="head"><div><h1>Hasta Academy</h1><p>Training and certification for every EMS trainer and Emsculpt NEO operator, on every machine.</p></div>
+  MAIN.innerHTML = `<div class="head"><div><h1>Hasta Academy</h1><p>Training and certification for every EMS trainer and body sculpting operator, on every machine.</p></div>
       <div class="acts">${me.medical_lead ? pill('good', 'Medical lead') : ''}${me.master_on.length ? pill('active', 'Master Trainer') : ''}</div></div>
     <nav class="tabs">${tabs.map(([k, ic, l]) => `<button data-tab="${k}" class="${k === tab ? 'on' : ''}">${icon(ic, 17)}${l}</button>`).join('')}</nav><div data-body></div>`;
   MAIN.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => go(`#/academy?tab=${b.dataset.tab}`)));
@@ -246,13 +246,13 @@ async function tTrainees(el, ctx) {
     ${records.some(r => r.status === 'certified' || r.status === 'closed') ? `<h3 style="margin:22px 0 10px">Completed</h3><section class="panel flush"><div class="rows">${records.filter(r => r.status === 'certified' || r.status === 'closed').map(r => recordRow(r, mName, false)).join('')}</div></section>` : ''}`;
   el.querySelector('[data-open]')?.addEventListener('click', () => modal({
     title: 'Open training', body: `<form data-f class="stack" style="gap:12px">${field('Trainee', sel('staff_id', trainees.map(t => [t.id, t.name])))}${field('Machine', sel('machine_type_id', me.master_on.map(id => [id, mName(id)])))}${field('Type', sel('kind', [['initial', 'Initial certification'], ['renewal', 'Renewal']]))}
-      <p class="small muted">Uses the approved curriculum for the machine's programme. EMS suits: trainees need the EMS trainer skill. Emsculpt NEO: doctors, nurses or EMS trainers who have completed BTL application training.</p></form>`,
+      <p class="small muted">Uses the approved curriculum for the machine's programme. EMS suits: trainees need the EMS trainer skill. Body sculpting (EMSzero Neo): doctors, nurses or EMS trainers who have had the device training.</p></form>`,
     actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Open</button>`,
     onMount(m, close) { const s = m.querySelector('[data-save]'); s.addEventListener('click', () => busy(s, () => api('/staff/academy/records', { method: 'POST', body: formData(m.querySelector('[data-f]')) })).then(() => { close(); toast('Training opened'); again(); }).catch(() => {})); },
   }));
   el.querySelectorAll('[data-log]').forEach(b => b.addEventListener('click', () => modal({
     title: 'Log a supervised session', body: `<form data-f class="stack" style="gap:12px">${field('Session date', inp('session_date', today(), `type="date" max="${today()}"`))}${field('Booking ID', inp('appointment_id', '', 'inputmode="numeric" placeholder="Optional"'), 'links the log to an attended booking')}
-      <label class="check"><input type="checkbox" name="first_session"><span>This was the client's first session (first EMS session, or first treatment of a new Emsculpt NEO course)</span></label>
+      <label class="check"><input type="checkbox" name="first_session"><span>This was the client's first session (first EMS session, or first treatment of a new body sculpting course)</span></label>
       ${(records.find(r => r.id === +b.dataset.log) || {}).trainee_role === 'trainee' ? '<label class="check"><input type="checkbox" name="client_consent"><span>The client agreed, before the session, to an Academy trainee working with them under my supervision</span></label>' : ''}${field('Notes', `<textarea class="in" name="notes" maxlength="300"></textarea>`)}
       <p class="small muted">You confirm you directly supervised this session. Signed in your name.</p></form>`,
     actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Sign session</button>`,

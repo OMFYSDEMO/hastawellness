@@ -52,6 +52,7 @@ export default {
       if (path === '/api/lead') return await handleLead(request, env, ctx);
       if (path === '/api/instagram/webhook') return await handleInstagram(request, env, url, ctx);
       if (path === '/api/shop/order' || path === '/api/shop/verify' || path === '/api/razorpay/webhook') return await handleShopApi(request, env, url, ctx, path);
+      if (path === '/emsculpt-neo-trivandrum/' || path === '/emsculpt-neo-trivandrum') return new Response(null, { status: 301, headers: { location: '/body-sculpting-trivandrum/' } });
       if (path === '/shop' || path === '/terms' || path === '/refund-policy' || path === '/delivery-policy' || path === '/contact') return new Response(null, { status: 301, headers: { location: path + '/' + url.search } });
       if (path === '/shop/' && request.method === 'GET') return await shopPage(env, url);
       if (path === '/shop/order/' && request.method === 'GET') return await orderPage(env, url);
