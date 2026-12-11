@@ -163,7 +163,7 @@ export async function handleEms(request, env, url, ctx, base, serveAsset) {
     const res = await serveAsset(request, env, url);
     const headers = new Headers(res.headers);
     headers.set('x-robots-tag', 'noindex, nofollow');
-    if (path.startsWith('/ems/')) headers.set('cache-control', 'public, max-age=300, must-revalidate');
+    if (path.startsWith('/ems/')) headers.set('cache-control', url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'public, max-age=300, must-revalidate');
     return new Response(res.body, { status: res.status, headers });
   }
   if (path.startsWith('/api/')) {

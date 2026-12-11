@@ -91,7 +91,7 @@ ${opt.css ? `<style>${opt.css}</style>` : ''}<style>.jobs{display:grid;gap:16px}
 .apply{position:sticky;top:100px}form.lead input[type=email],form.lead input[type=file],form.lead textarea{width:100%;padding:12px 14px;border:1px solid var(--line);border-radius:6px;font:inherit;font-size:15px;color:var(--green);background:#fff}form.lead textarea{min-height:90px;resize:vertical}
 .okmsg{padding:22px;border-left:2px solid var(--gold);background:var(--soft);margin-bottom:20px}.errmsg{padding:14px;border-left:2px solid #a0442f;background:#fbefeb;margin-bottom:14px;color:#7a3322}
 @media(max-width:900px){.jd{grid-template-columns:1fr}.apply{position:static}.job{grid-template-columns:1fr}}</style>
-<script async src="https://www.googletagmanager.com/gtag/js?id=G-VNLXJEJ7ZJ"></script>
+<script>window.addEventListener("load",function(){setTimeout(function(){var s=document.createElement("script");s.async=true;s.src="https://www.googletagmanager.com/gtag/js?id=G-VNLXJEJ7ZJ";document.head.appendChild(s)},1500)});</script>
 <script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-VNLXJEJ7ZJ',{allow_google_signals:false,allow_ad_personalization_signals:false});
 document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a,button'):null;if(!a)return;var h=a.getAttribute('href')||'',t=(a.textContent||'').replace(/\\s+/g,' ').trim().slice(0,60);
 if(h.indexOf('tel:')===0)gtag('event','call_click',{link_text:t});else if(/wa\\.me|whatsapp\\.com/i.test(h))gtag('event','whatsapp_click',{link_text:t});else if(/google\\.[a-z.]+\\/maps/i.test(h))gtag('event','directions_click',{link_text:t});},true);</script>

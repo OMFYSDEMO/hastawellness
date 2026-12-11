@@ -151,6 +151,10 @@ async function doctorsSection(env) {
 }
 
 async function serveAsset(request, env, url) {
+  // Built website pages are kept in the edge cache for 5 minutes, keyed by path (query strings like ?src= share one copy).
+  const pageLike = request.method === 'GET' && (url.pathname.endsWith('/') || !/\.\w+$/.test(url.pathname)) && !isPreviewHost(url.hostname);
+  const cacheKey = pageLike ? new Request(url.origin + url.pathname, { method: 'GET' }) : null;
+  if (cacheKey) { try { const hit = await caches.default.match(cacheKey); if (hit) return hit; } catch { /* cache unavailable */ } }
   const res = await env.ASSETS.fetch(request);
   const type = res.headers.get('content-type') || '';
   const headers = new Headers(res.headers);
@@ -169,7 +173,9 @@ async function serveAsset(request, env, url) {
     headers.set('cache-control', 'public, max-age=300, must-revalidate');
     headers.delete('content-length');
     headers.delete('etag');
-    return new Response(html, { status: 200, headers });
+    const out = new Response(html, { status: 200, headers });
+    if (cacheKey) { try { await caches.default.put(cacheKey, out.clone()); } catch { /* cache unavailable */ } }
+    return out;
   }
   if (res.status === 200 && url.pathname.startsWith('/fonts/')) {
     headers.set('cache-control', 'public, max-age=31536000, immutable');
