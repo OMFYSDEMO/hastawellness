@@ -101,7 +101,8 @@ export async function batchDetail(env, me, id) {
     }
     // Falling-behind flags.
     const f = row.flags, started = batch.start_date <= today();
-    if (a.status === 'offered') f.push(row.offer_expires && row.offer_expires < today() ? 'Offer expired — fee not paid' : 'Fee not paid yet');
+    const feePaid = row.fee && row.fee.status === 'final' && row.fee.due <= 0;
+    if (a.status === 'offered') f.push(feePaid ? 'Fee paid — enrol in Academy → Admissions to create the login and open training' : row.offer_expires && row.offer_expires < today() ? 'Offer expired — fee not paid' : 'Fee not paid yet');
     if (a.status === 'enrolled') {
       if (row.fee && row.fee.due > 0) f.push(`Fee due ₹${row.fee.due}`);
       if (!row.record) f.push('Training record not open');
