@@ -296,7 +296,7 @@ async function createFor(env, me, line, b) {
   let res, entity;
   if (b.type === 'expense') {
     if (line.debit <= 0) return [400, 'Only money paid out can be an expense.'];
-    res = await EXP.saveExpense(env, me, null, { spent_on: line.txn_date, category: b.category, description: b.description, payee: b.payee, amount: amt, mode: EXP.EXP_MODES[b.mode] ? b.mode : 'bank', reference: ref, bill_no: b.bill_no });
+    res = await EXP.saveExpense(env, me, null, { spent_on: line.txn_date, category: b.category, description: b.description, payee: b.payee, amount: amt, mode: EXP.EXP_MODES[b.mode] && b.mode !== 'director' ? b.mode : 'bank', reference: ref, bill_no: b.bill_no });
     entity = 'expense';
   } else if (b.type === 'supplier_payment') {
     if (line.debit <= 0) return [400, 'Only money paid out can be a supplier payment.'];
@@ -334,7 +334,7 @@ export async function bankRoute(env, me, p, m, b, q, H) {
   let r;
   if (p === '/bank' && m === 'GET') {
     const acc = parseInt(q('account'), 10) || null;
-    return api({ ok: true, ...(await overview(env, acc, q('from'), q('to'))), admin: !!me.admin, cats: EXP.EXP_CATS, exp_modes: EXP.EXP_MODES });
+    return api({ ok: true, ...(await overview(env, acc, q('from'), q('to'))), admin: !!me.admin, cats: EXP.EXP_CATS, exp_modes: Object.fromEntries(Object.entries(EXP.EXP_MODES).filter(([k]) => k !== 'director')) });
   }
   if (p === '/bank/accounts' && m === 'POST') { if (!me.admin) return api({ ok: false, error: 'Admins only.' }, 403); return done(await saveAccount(env, me, b)); }
   if (p === '/bank/import' && m === 'POST') return done(await importStatement(env, me, b));

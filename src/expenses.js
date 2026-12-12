@@ -15,17 +15,20 @@ const parse = (s, f) => { try { return s ? JSON.parse(s) : f; } catch { return f
 export const EXP_CATS = ['Rent', 'Electricity & water', 'Internet & phone', 'Salaries & wages', 'Consultant fees', 'Lab & outsourced work', 'Clinic consumables',
   'Housekeeping & cleaning', 'Repairs & maintenance', 'Marketing & advertising', 'Printing & stationery', 'Travel & conveyance', 'Staff welfare & refreshments',
   'Professional fees', 'Bank charges', 'Taxes, licences & fees', 'Equipment', "Directors' remuneration", 'Director loans & reimbursements', 'Miscellaneous'];
-export const EXP_MODES = { cash: 'Cash', upi: 'UPI', card: 'Card', bank: 'Bank transfer / cheque' };
+export const EXP_MODES = { cash: 'Cash', upi: 'UPI', card: 'Card', bank: 'Bank transfer / cheque', director: 'Paid by a director' };
+// 'director' = a director paid from their own money: the company owes it back, so a director loan (in) is kept in step with the expense.
+const DIRS = "SELECT id, name FROM co_people WHERE (',' || roles || ',') LIKE '%,director,%' AND active=1 ORDER BY name";
 const isMgr = me => me.admin || me.role === 'manager';
 
 export async function listExpenses(env, from, to) {
-  const { results } = await env.DB.prepare('SELECT * FROM cl_expenses WHERE spent_on BETWEEN ? AND ? ORDER BY spent_on DESC, id DESC').bind(from, to).all();
+  const { results } = await env.DB.prepare("SELECT e.*, (SELECT l.person_id FROM co_director_loans l WHERE l.expense_id=e.id AND l.kind='in' AND l.voided=0) director_id, (SELECT p.name FROM co_director_loans l JOIN co_people p ON p.id=l.person_id WHERE l.expense_id=e.id AND l.kind='in' AND l.voided=0) director_name FROM cl_expenses e WHERE e.spent_on BETWEEN ? AND ? ORDER BY e.spent_on DESC, e.id DESC").bind(from, to).all();
+  const { results: directors } = await env.DB.prepare(DIRS).all();
   const rows = (results || []).map(x => ({ ...x, receipt: parse(x.receipt, null) ? { name: parse(x.receipt).name } : null }));
   const live = rows.filter(x => !x.voided);
   const by = (k) => Object.entries(live.reduce((a, x) => (a[x[k]] = r2((a[x[k]] || 0) + x.amount), a), {})).map(([key, total]) => ({ key, total })).sort((a, b) => b.total - a.total);
   const { results: sup } = await env.DB.prepare('SELECT p.paid_on, p.amount, p.mode, p.reference, s.name supplier FROM cl_supplier_payments p JOIN cl_suppliers s ON s.id=p.supplier_id WHERE p.voided=0 AND p.paid_on BETWEEN ? AND ? ORDER BY p.paid_on DESC').bind(from, to).all();
   return { from, to, expenses: rows, total: r2(live.reduce((s, x) => s + x.amount, 0)), gst: r2(live.reduce((s, x) => s + (x.gst_amount || 0), 0)), by_category: by('category'), by_mode: by('mode'),
-    supplier_payments: sup || [], supplier_total: r2((sup || []).reduce((s, x) => s + x.amount, 0)), categories: EXP_CATS, modes: EXP_MODES };
+    supplier_payments: sup || [], supplier_total: r2((sup || []).reduce((s, x) => s + x.amount, 0)), categories: EXP_CATS, modes: EXP_MODES, directors: directors || [] };
 }
 
 export async function saveExpense(env, me, id, b) {
@@ -37,7 +40,9 @@ export async function saveExpense(env, me, id, b) {
   if (!(amount > 0 && amount < 10000000)) return R(400, 'Enter the amount paid.');
   if (gst !== null && !(gst >= 0 && gst < amount)) return R(400, 'GST must be less than the amount paid.');
   if (!mode) return R(400, 'Choose how it was paid.');
-  if (mode !== 'cash' && ref.length < 3) return R(400, mode === 'upi' ? 'Enter the UPI reference (UTR).' : 'Enter the payment reference.');
+  let dir = null;
+  if (mode === 'director') { dir = await env.DB.prepare(DIRS.replace(' ORDER BY name', ' AND id=?')).bind(parseInt(b.director_id, 10) || 0).first(); if (!dir) return R(400, 'Choose which director paid.'); }
+  if (mode !== 'cash' && mode !== 'director' && ref.length < 3) return R(400, mode === 'upi' ? 'Enter the UPI reference (UTR).' : 'Enter the payment reference.');
   const on = isDate(b.spent_on) && b.spent_on <= today() ? b.spent_on : null;
   if (!on) return R(400, 'Choose the date paid (not in the future).');
   if (mode === 'cash') {
@@ -56,7 +61,24 @@ export async function saveExpense(env, me, id, b) {
     id = (await env.DB.prepare('INSERT INTO cl_expenses (spent_on, category, description, payee, amount, gst_amount, mode, reference, bill_no, receipt, staff_id, staff_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').bind(...vals, receipt, me.id, me.name).run()).meta.last_row_id;
     await audit(env, me, 'expense.add', 'expense', id, `₹${amount} ${mode} ${category}: ${description}`);
   }
+  await syncDirectorLoan(env, me, id, dir, { on, amount, description, ref });
   return OK({ id });
+}
+
+// Keeps the director-loan (in) for a 'Paid by a director' expense in step: added, updated, or voided when the expense stops being director-paid.
+async function syncDirectorLoan(env, me, id, dir, x) {
+  const cur = await env.DB.prepare("SELECT * FROM co_director_loans WHERE expense_id=? AND kind='in' AND voided=0").bind(id).first();
+  const note = `Paid for the clinic from own money – expense #${id}: ${x.description}`.slice(0, 200);
+  if (dir && cur) {
+    await env.DB.prepare('UPDATE co_director_loans SET person_id=?, txn_date=?, amount=?, mode=NULL, reference=?, note=? WHERE id=?').bind(dir.id, x.on, x.amount, nz(x.ref), note, cur.id).run();
+    if (cur.person_id !== dir.id || cur.amount !== x.amount || cur.txn_date !== x.on) await audit(env, me, 'loan.in', 'director_loan', cur.id, `${dir.name}: owed ₹${x.amount} for expense #${id} (updated)`);
+  } else if (dir) {
+    const r = await env.DB.prepare("INSERT INTO co_director_loans (person_id, txn_date, kind, amount, mode, reference, note, expense_id, created_by) VALUES (?,?,'in',?,NULL,?,?,?,?)").bind(dir.id, x.on, x.amount, nz(x.ref), note, id, me.name).run();
+    await audit(env, me, 'loan.in', 'director_loan', r.meta.last_row_id, `${dir.name}: owed ₹${x.amount} for expense #${id} (paid from own money)`);
+  } else if (cur) {
+    await env.DB.prepare('UPDATE co_director_loans SET voided=1, void_reason=?, voided_by=?, voided_at=? WHERE id=?').bind(x.reason || `Expense #${id} no longer marked as paid by a director`, me.name, nowIso(), cur.id).run();
+    await audit(env, me, 'loan.void', 'director_loan', cur.id, x.reason || `Expense #${id} no longer paid by a director`);
+  }
 }
 
 export async function voidExpense(env, me, id, b) {
@@ -66,6 +88,7 @@ export async function voidExpense(env, me, id, b) {
   if (!x) return R(404, 'Expense not found.');
   await env.DB.prepare('UPDATE cl_expenses SET voided=1, void_reason=?, voided_by=?, voided_at=? WHERE id=?').bind(reason, me.name, nowIso(), id).run();
   await audit(env, me, 'expense.void', 'expense', id, `₹${x.amount} ${x.category}: ${reason}`);
+  await syncDirectorLoan(env, me, id, null, { reason: `Expense #${id} voided: ${reason}`.slice(0, 200) });
   return OK();
 }
 
