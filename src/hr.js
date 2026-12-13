@@ -664,13 +664,14 @@ export async function hrRoute(request, env, url, me, p, m, b, q, base) {
     return api({ ok: true });
   }
   if (p === '/hr/settings' && m === 'PUT') {
-    const keys = ['geo_lat', 'geo_lng', 'geo_radius_m', 'att_grace_min', 'leave_annual_per_month', 'leave_sick_per_month', 'leave_sick_per_year', 'leave_casual_per_year'].concat(me.admin ? ['leave_approvers'] : []);
+    const keys = ['geo_lat', 'geo_lng', 'geo_radius_m', 'att_grace_min', 'leave_annual_per_month', 'leave_sick_per_month', 'leave_sick_per_year', 'leave_casual_per_year'].concat(me.admin ? ['leave_approvers', 'hr_leads'] : []);
     const lat = b.geo_lat !== undefined ? Number(b.geo_lat) : null, lng = b.geo_lng !== undefined ? Number(b.geo_lng) : null;
     if (lat !== null && (!(lat >= 6 && lat <= 37) || !(lng >= 68 && lng <= 98))) return done(R(400, 'That location is not in India — check the latitude / longitude.'));
     if (b.geo_radius_m !== undefined && !(Number(b.geo_radius_m) >= 30 && Number(b.geo_radius_m) <= 1000)) return done(R(400, 'Geofence radius: 30–1000 metres.'));
     if (b.leave_approvers !== undefined) b.leave_approvers = String(b.leave_approvers).split(',').map(Number).filter(Boolean).join(',');
+    if (b.hr_leads !== undefined) b.hr_leads = String(b.hr_leads).split(',').map(Number).filter(Boolean).join(',');
     for (const k of keys) if (b[k] !== undefined) {
-      const v = k === 'leave_approvers' ? b[k] : String(Number(b[k]) || 0);
+      const v = k === 'leave_approvers' || k === 'hr_leads' ? b[k] : String(Number(b[k]) || 0);
       await env.DB.prepare('INSERT INTO cl_settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(k, v).run();
     }
     await audit(env, me, 'hr.settings', 'settings', null, JSON.stringify(b).slice(0, 300)); return api({ ok: true });

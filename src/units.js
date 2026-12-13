@@ -57,7 +57,7 @@ async function dayData(env, unitId, d, withVideo) {
   const [unit, devices, rota, leave, appts, certs] = await Promise.all([
     getUnit(env, unitId),
     q("SELECT id, name, machine_type_id FROM ems_devices WHERE unit_id=? AND status='active' ORDER BY id", unitId),
-    q(`SELECT r.*, s.name, s.skills FROM ems_rota r JOIN ems_staff s ON s.id=r.staff_id AND s.active=1 WHERE r.weekday=? ${withVideo ? '' : 'AND r.unit_id=?'}`, ...(withVideo ? [wd] : [wd, unitId])),
+    q(`SELECT r.*, s.name, s.skills FROM ems_rota r JOIN ems_staff s ON s.id=r.staff_id AND s.active=1 AND NOT EXISTS (SELECT 1 FROM hr_inductions hi WHERE hi.staff_id=s.id AND hi.signed_off_at IS NULL) WHERE r.weekday=? ${withVideo ? '' : 'AND r.unit_id=?'}`, ...(withVideo ? [wd] : [wd, unitId])),
     q('SELECT staff_id FROM ems_leave WHERE day=?', d),
     q("SELECT id, unit_id, kind, mode, start_at, duration, device_id, trainer_id, client_id FROM ems_appointments WHERE substr(start_at,1,10)=? AND status IN ('booked','attended')", d),
     q("SELECT staff_id, machine_type_id FROM ems_certifications WHERE status='active' AND issued_on <= ? AND valid_until >= ?", d, d),

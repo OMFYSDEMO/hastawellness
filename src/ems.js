@@ -1458,6 +1458,7 @@ async function saveUser(env, id, b) {
   if (name.length < 2 || !/^[a-z0-9._-]{3,40}$/.test(username) || (username === 'hasta' && !(cur && cur.username === 'hasta'))) return bad('Enter a name and a username (letters and numbers, not "hasta").');
   if (cur && cur.username === 'hasta' && (username !== 'hasta' || b.role !== 'admin' || b.active === false)) return bad('The main clinic admin account keeps the username "hasta" and stays an active admin.');
   const pw = String(b.password || '');
+  if (!id) return bad('New staff are added in the clinic app (Settings → Team) from an accepted offer, so they go through recruitment and induction.');
   if (!id && pw.length < 8) return bad('Set a password of at least 8 characters.');
   if (pw && pw.length < 8) return bad('Passwords need at least 8 characters.');
   const dup = await env.DB.prepare('SELECT id FROM ems_staff WHERE username=? AND id != ?').bind(username, id || 0).first();

@@ -15,7 +15,7 @@ import { NAV_LINKS } from './site_nav.js';
 const PHONE_DISPLAY = '+91 97784 58883';
 const PHONE_TEL = '+919778458883';
 const JOB_STATUSES = ['draft', 'published', 'closed'];
-const APP_STATUSES = ['new', 'shortlisted', 'interviewed', 'hired', 'rejected'];
+const APP_STATUSES = ['new', 'shortlisted', 'interview', 'interviewed', 'offer', 'hired', 'rejected', 'withdrawn'];
 const EMPLOYMENT_TYPES = { FULL_TIME: 'Full-time', PART_TIME: 'Part-time', CONTRACTOR: 'Visiting / consultant', TEMPORARY: 'Temporary', INTERN: 'Internship' };
 const APP_RETENTION_DAYS = 180;
 const CV_MAX = 5 * 1024 * 1024;
@@ -276,10 +276,11 @@ function backTo(url, slug, error, ok) {
 
 export async function purgeOldApplications(env) {
   const { results } = await env.DB.prepare(
-    "SELECT id, cv_key FROM applications WHERE status != 'hired' AND created_at < strftime('%Y-%m-%dT%H:%M:%SZ','now', ?)"
+    "SELECT id, cv_key FROM applications WHERE status NOT IN ('hired','offer','interview','interviewed') AND created_at < strftime('%Y-%m-%dT%H:%M:%SZ','now', ?)"
   ).bind(`-${APP_RETENTION_DAYS} days`).all();
   for (const r of results || []) {
     if (r.cv_key && env.CVS) await env.CVS.delete(r.cv_key);
+    await env.DB.prepare('DELETE FROM hr_scores WHERE application_id = ?').bind(r.id).run();
     await env.DB.prepare('DELETE FROM applications WHERE id = ?').bind(r.id).run();
   }
   console.log('Application retention clean-up removed', (results || []).length, 'rows');
@@ -418,7 +419,7 @@ ${seed}${cards}
 <p class="muted">Public careers page: <a href="/careers/" target="_blank" rel="noopener">/careers/</a> · Published jobs also appear in the sitemap for Google Jobs.</p>`);
 }
 
-async function insertJob(env, data) {
+export async function insertJob(env, data) {
   const slug = await uniqueSlug(env, slugify(data.title), 0);
   const publishedAt = data.status === 'published' ? new Date().toISOString() : null;
   const r = await env.DB.prepare(`INSERT INTO jobs (slug, ${JOB_COLS.join(', ')}, published_at) VALUES (?, ${JOB_COLS.map(() => '?').join(', ')}, ?)`)

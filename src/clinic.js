@@ -25,6 +25,7 @@ import { hrRoute, kioskRoute, scanRoute, uploadSickCert } from './hr.js';
 import { docsRoute, uploadDocFile } from './docs.js';
 import * as EXP from './expenses.js';
 import { disciplineRoute } from './discipline.js';
+import { recruitRoute, checkNewMember, afterNewMember, notInducted } from './recruit.js';
 import { dutyRoute } from './duty.js';
 import * as LFU from './leadfu.js';
 import { emsForPatient, link as emsLink, unlink as emsUnlink, recheck as emsRecheck, billPackage, legacyPayments, moveLegacyPayment, resolveLegacyPayment, emsAppointments, emsAlerts, markEmsAppt } from './emslink.js';
@@ -61,7 +62,7 @@ const HOURS = { 0: ['10:00', '16:00'], 1: ['10:00', '20:30'], 2: ['10:00', '20:3
 const DEFAULT_DEPTS = [['Dental', '#2f6f8f'], ['Skin & Aesthetics', '#b0607a'], ['Hair', '#8a6a2f'], ['Wellness', '#34595e'], ['Body Contouring', '#6b4a8f'], ['General / Clinic', '#5e6d6c']];
 const SETTING_KEYS = { legal_name: 'HASWEL CARE Private Limited', trade_name: 'Hasta Wellness', gstin: '', address: '1st floor, Anjali Arcade, near Nippon Toyota, Technopark Phase 3 Service Road, Kazhakkoottam, Thiruvananthapuram, Kerala 695582', state: 'Kerala (32)', phone: '+91 97784 58883', email: 'hello@hastawellnessclinic.com', invoice_prefix: 'HW', discount_limit_pct: '10', discount_approvers: '', invoice_footer: 'Thank you for choosing Hasta Wellness.',
   // Attendance & leave (src/hr.js)
-  leave_approvers: '', leave_annual_per_month: '1', leave_sick_per_month: '1', leave_sick_per_year: '0', leave_casual_per_year: '0', att_grace_min: '10', geo_lat: '', geo_lng: '', geo_radius_m: '150' };
+  leave_approvers: '', hr_leads: '', leave_annual_per_month: '1', leave_sick_per_month: '1', leave_sick_per_year: '0', leave_casual_per_year: '0', att_grace_min: '10', geo_lat: '', geo_lng: '', geo_radius_m: '150' };
 
 async function audit(env, me, action, entity, id, detail) {
   await env.DB.prepare('INSERT INTO cl_audit (staff_id, staff_name, action, entity, entity_id, detail) VALUES (?,?,?,?,?,?)').bind(me.id, me.name, action, entity, id || null, detail ? String(detail).slice(0, 500) : null).run();
@@ -130,9 +131,9 @@ function shell(base) {
 <link rel="icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=12">
-<link rel="modulepreload" href="/clinic/app.js?v=57"><link rel="modulepreload" href="/ems/core.js?v=15">
+<link rel="modulepreload" href="/clinic/app.js?v=58"><link rel="modulepreload" href="/ems/core.js?v=15">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/clinic/app.js?v=57"></script></body></html>`;
+<script type="module" src="/clinic/app.js?v=58"></script></body></html>`;
 }
 
 // Attendance screen for the clinic desktop: shows the rotating clock-in QR code.
@@ -311,6 +312,7 @@ async function route(request, env, url, p, base) {
   if (sr) return sr;
   // Care records: notes, dental chart, plans, recalls, photos (src/care.js)
   { const dr = await disciplineRoute(request, env, url, me, p, m, b); if (dr) return dr; }
+  { const rr = await recruitRoute(request, env, url, me, p, m, b); if (rr) return rr; }
   { const dr = await dutyRoute(request, env, url, me, p, m, b); if (dr) return dr; }
   { const dr = await docsRoute(request, env, url, me, p, m, b, q); if (dr) return dr; }
   { const hr = await hrRoute(request, env, url, me, p, m, b, q, base); if (hr) return hr; }
@@ -407,7 +409,11 @@ async function saveMember(env, me, id, b) {
     b.password = crypto.randomUUID() + crypto.randomUUID();
     apps = [];
   }
+  let offer = null, isNewMember = !id;
   if (!id) {
+    const [gate, o] = await checkNewMember(env, me, b);
+    if (gate) return R(400, gate, { code: 'offer_needed' });
+    offer = o;
     if (!/^[a-z0-9._-]{3,40}$/.test(username)) return R(400, 'Username: 3–40 lowercase letters, numbers, dots or hyphens.');
     if (String(b.password || '').length < 8) return R(400, 'Set a password of at least 8 characters.');
     if (await env.DB.prepare('SELECT 1 FROM ems_staff WHERE username=?').bind(username).first()) return R(400, 'That username is taken.');
@@ -431,7 +437,8 @@ async function saveMember(env, me, id, b) {
     await env.DB.prepare('UPDATE ems_staff SET reg_council=?, web_show=?, web_title=?, web_bio=?, web_order=? WHERE id=?')
       .bind(nz(clean(w.council, 80)), show ? 1 : 0, nz(clean(w.title, 80)), nz(clean(w.bio, 400)), Math.max(0, Math.min(99, parseInt(w.order, 10) || 0)), id).run();
   }
-  await audit(env, me, id ? 'team.save' : 'team.add', 'staff', id, name + (external ? ' (external consultant)' : ''));
+  await audit(env, me, isNewMember ? 'team.add' : 'team.save', 'staff', id, name + (external ? ' (external consultant)' : ''));
+  if (isNewMember) await afterNewMember(env, me, id, b, offer);
   return OK({ id });
 }
 
@@ -773,6 +780,9 @@ async function saveAppointment(env, me, id, b) {
     if (!(await env.DB.prepare('SELECT 1 FROM cl_staff_depts WHERE staff_id=? AND dept_id=?').bind(f.doctor_id, f.dept_id).first()))
       return R(400, `${doc.name} is not set up to work in this department. An admin can change this in Settings → Team.`);
   }
+  { const ni = await notInducted(env, [f.doctor_id, f.assistant_id].filter(x => !old || (x !== old.doctor_id && x !== old.assistant_id)));
+    if (ni.length)
+      return R(400, `${ni.map(x => x.name).join(' and ')} ${ni.length > 1 ? 'have' : 'has'} not finished induction, so cannot be booked with patients yet (Staff → Induction).`); }
   for (const [fld, val, label] of [['doctor_id', f.doctor_id, 'The clinician'], ['room_id', f.room_id, 'The room'], ['assistant_id', f.assistant_id, 'The assistant'], ['patient_id', f.patient_id, 'The patient']]) {
     const c = await clash(env, id, fld, val, f.start_at, f.minutes);
     if (c) return R(409, `${label} already has an appointment then (${c.name}, ${c.start_at.slice(11)}).`);

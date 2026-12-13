@@ -7,6 +7,7 @@ import { leadFollowModal, fuSummary } from '../ems/leadfu.js?v=1';
 import { viewShop } from './shop.js?v=7';
 import { viewCompany } from './company.js?v=2';
 import { viewBank } from './bank.js?v=1';
+import { viewRecruit, viewInduction, myInductionCard } from './recruit.js?v=1';
 
 const app = document.getElementById('app');
 let ME, B, MAIN, CAT = null;
@@ -1052,6 +1053,7 @@ function renderMyAttendance(d) {
   const openE = td && td.entries.find(e => !e.out_at);
   MAIN.innerHTML = `<div class="head"><div><h1>My attendance</h1><p>${esc(ME.name)}${d.profile ? ` · ${d.profile.daily_hours} h a day · weekly off ${DOW[d.profile.weekly_off]} · shift from ${esc(fTime(d.profile.shift_start))}` : ''}</p></div>
       <div class="acts"><button class="btn gold" data-apply>${icon('calendar-plus', 18)}Apply for leave</button></div></div>
+    <div data-myind></div>
     <div class="grid2">
       <section class="panel"><div class="panel-h"><div class="t">${icon('clock', 20)}<h3>Today</h3></div></div>
         ${!d.profile ? `<p class="muted">Your attendance has not been set up yet. Ask Sherly or a manager.</p>` : td && td.status === 'off' ? '<p>Weekly off.</p>' : td && td.status === 'holiday' ? `<p>Holiday — ${esc(td.label)}</p>` : td && td.status === 'leave' ? `<p>On ${esc(LEAVE_KIND[td.kind] || 'leave')}.</p>`
@@ -1078,6 +1080,7 @@ function renderMyAttendance(d) {
   MAIN.querySelector('[data-pm]').onclick = () => go('#/attendance?m=' + prevMonth(d.month));
   MAIN.querySelector('[data-nm]').onclick = () => go('#/attendance?m=' + nextMonth(d.month));
   MAIN.querySelector('[data-apply]').onclick = () => leaveModal(d, null, () => route());
+  myInductionCard(MAIN.querySelector('[data-myind]'), ME.name);
   myDuty(MAIN.querySelector('[data-myduty]'), d.month);
   MAIN.querySelectorAll('[data-cert]').forEach(b => b.onclick = () => certModal(b.dataset.cert, () => route()));
   MAIN.querySelectorAll('[data-cancel]').forEach(b => b.onclick = () => busy(b, () => api(`/clinic/hr/leave/${b.dataset.cancel}/cancel`, { method: 'POST', body: {} })).then(() => { toast('Application withdrawn'); route(); }).catch(() => {}));
@@ -1110,14 +1113,16 @@ function leaveModal(d, staff, after) {
 
 // ---- Staff (managers & leave approver) ----
 function staffTabs(tab) {
-  const T = hrUser() ? [['today', 'Today'], ['month', 'Attendance'], ['leave', 'Leave'], ['absences', 'Absences & warnings'], ['discipline', 'Discipline'], ['duty', 'Duty & scores'], ...(isMgr() ? [['docs', 'Documents'], ['files', 'Staff files'], ['pay', 'Pay'], ['setup', 'Setup']] : [])] : [['discipline', 'Discipline']];
+  const T = hrUser() ? [['today', 'Today'], ['month', 'Attendance'], ['leave', 'Leave'], ['absences', 'Absences & warnings'], ['discipline', 'Discipline'], ['duty', 'Duty & scores'], ['recruit', 'Recruitment'], ['induction', 'Induction'], ...(isMgr() ? [['docs', 'Documents'], ['files', 'Staff files'], ['pay', 'Pay'], ['setup', 'Setup']] : [])] : [['recruit', 'Recruitment'], ['induction', 'Induction'], ['discipline', 'Discipline']];
   return `<nav class="tabs">${T.map(([k, l]) => `<a href="#/staff?tab=${k}" class="${k === tab ? 'on' : ''}" style="text-decoration:none">${l}</a>`).join('')}</nav>`;
 }
 async function viewStaff(tab, q) {
-  if (!hrUser() && !(isDoc() && tab === 'discipline')) { if (isDoc()) return go('#/staff?tab=discipline'); MAIN.innerHTML = emptyState('lock', 'Only managers and the leave approver can see this.'); return; }
+  if (!hrUser() && !(isDoc() && ['discipline', 'recruit', 'induction'].includes(tab))) { if (isDoc()) return go('#/staff?tab=recruit'); MAIN.innerHTML = emptyState('lock', 'Only managers and the leave approver can see this.'); return; }
   const head = (sub, acts = '') => `<div class="head"><div><h1>Staff</h1><p>${sub}</p></div><div class="acts" style="display:flex;gap:8px;flex-wrap:wrap">${acts}</div></div>${staffTabs(tab)}`;
   if (tab === 'discipline') return q.get('case') ? viewDiscCase(+q.get('case'), head) : viewDiscipline(head);
   if (tab === 'duty') return viewDuty(head, q);
+  if (tab === 'recruit') return viewRecruit(MAIN, q, { head, go, route });
+  if (tab === 'induction') return viewInduction(MAIN, q, { head, go, route });
   if (tab === 'today') {
     const d = await api('/clinic/hr/today');
     const lab = x => x.status === 'in' ? pill('final', 'In') : x.status === 'present' ? pill('billed', 'Finished') : x.status === 'leave' ? pill('package', LEAVE_KIND[x.kind]) : x.status === 'off' ? pill('no_charge', 'Weekly off') : x.status === 'holiday' ? pill('no_charge', 'Holiday') : x.status === 'pending' ? pill('draft', 'Leave pending') : pill('no_show', 'Not in yet');
@@ -1214,6 +1219,7 @@ async function viewStaff(tab, q) {
         <form data-lv class="stack" style="gap:12px"><div class="grid2">${field('Paid annual leave per month', inp('leave_annual_per_month', S.leave_annual_per_month ?? 1, 'type="number" step="0.5" min="0" max="5"'))}${field('Paid sick days earned per month', inp('leave_sick_per_month', S.leave_sick_per_month ?? 1, 'type="number" step="0.5" min="0" max="3"'))}</div>
         ${field('Casual leave per year', inp('leave_casual_per_year', S.leave_casual_per_year ?? 0, 'type="number" min="0" max="30"'))}
         ${ME.admin ? field('Leave approver(s)', `<div class="checks">${B.team.filter(t => t.active).map(t => `<label><input type="checkbox" name="appr" value="${t.id}"${String(S.leave_approvers || '').split(',').map(Number).includes(t.id) ? ' checked' : ''}> ${esc(t.name)}</label>`).join('')}</div>`) : `<p class="small">Leave approver: <b>${esc(String(S.leave_approvers || '').split(',').map(Number).filter(Boolean).map(staffName).join(', ') || 'admin')}</b></p>`}
+        ${ME.admin ? field('Operations Head (approves vacancies and job offers)', `<div class="checks">${B.team.filter(t => t.active && !t.external).map(t => `<label><input type="checkbox" name="hrl" value="${t.id}"${String(S.hr_leads || S.leave_approvers || '').split(',').map(Number).includes(t.id) ? ' checked' : ''}> ${esc(t.name)}</label>`).join('')}</div>`, 'new posts and salaries above the approved range also need the MD (clinic admin)') : ''}
         <button class="btn" data-savelv>Save</button></form></section>
       </div>
       <div class="grid2">
@@ -1233,7 +1239,7 @@ async function viewStaff(tab, q) {
     MAIN.querySelector('[data-here]').onclick = e => { const btn = e.currentTarget; btn.disabled = true; navigator.geolocation.getCurrentPosition(p => { geo.geo_lat.value = p.coords.latitude.toFixed(6); geo.geo_lng.value = p.coords.longitude.toFixed(6); btn.disabled = false; toast(`Location found (±${Math.round(p.coords.accuracy)} m)`); }, () => { btn.disabled = false; toast('Could not get your location — allow location for this site.'); }, { enableHighAccuracy: true, timeout: 15000 }); };
     geo.onsubmit = e => { e.preventDefault(); busy(MAIN.querySelector('[data-savegeo]'), () => api('/clinic/hr/settings', { method: 'PUT', body: formData(geo) })).then(async () => { toast('Saved'); await refreshBoot(); route(); }).catch(() => {}); };
     const lv = MAIN.querySelector('[data-lv]');
-    lv.onsubmit = e => { e.preventDefault(); const body = formData(lv); delete body.appr; if (ME.admin) body.leave_approvers = [...lv.querySelectorAll('[name=appr]:checked')].map(x => x.value).join(','); busy(MAIN.querySelector('[data-savelv]'), () => api('/clinic/hr/settings', { method: 'PUT', body })).then(async () => { toast('Saved'); await refreshBoot(); route(); }).catch(() => {}); };
+    lv.onsubmit = e => { e.preventDefault(); const body = formData(lv); delete body.appr; delete body.hrl; if (ME.admin) { body.leave_approvers = [...lv.querySelectorAll('[name=appr]:checked')].map(x => x.value).join(','); body.hr_leads = [...lv.querySelectorAll('[name=hrl]:checked')].map(x => x.value).join(','); } busy(MAIN.querySelector('[data-savelv]'), () => api('/clinic/hr/settings', { method: 'PUT', body })).then(async () => { toast('Saved'); await refreshBoot(); route(); }).catch(() => {}); };
     const hol = MAIN.querySelector('[data-hol]');
     hol.onsubmit = e => { e.preventDefault(); busy(hol.querySelector('button'), () => api('/clinic/hr/holidays', { method: 'POST', body: formData(hol) })).then(() => route()).catch(() => {}); };
     MAIN.querySelectorAll('[data-delhol]').forEach(b => b.onclick = () => busy(b, () => api('/clinic/hr/holidays/' + b.dataset.delhol, { method: 'DELETE' })).then(() => route()).catch(() => {}));
@@ -1718,7 +1724,8 @@ const webVal = v => ({ show: !!(v.web && v.web.show), council: v.web && v.web.co
 function memberModal(t, reload) {
   const isNew = !t.id;
   modal({ title: isNew ? 'Add team member' : 'Edit · ' + t.name, wide: true,
-    body: `<form data-f class="stack" style="gap:14px"><div class="grid3">${field('Name', inp('name', t.name))}${field('Username', inp('username', t.username, isNew ? 'autocapitalize="none"' : 'disabled'))}${field(isNew ? 'Password' : 'New password', inp('password', '', 'type="password" autocomplete="new-password"'), isNew ? 'at least 8 characters' : 'leave blank to keep')}</div>
+    body: `<form data-f class="stack" style="gap:14px">${isNew ? `<div data-offerbox class="notice" style="margin:0">${icon('info', 18)}<div class="grow">New staff are added from an accepted offer (Staff → Recruitment). Their signed letter is filed and their induction opens automatically.
+        <div class="grid2" style="margin-top:8px">${field('Accepted offer', '<select class="in" name="offer_id"><option value="">Loading…</option></select>')}<div data-ovr hidden>${field('Reason for adding without an offer (MD only)', inp('override_reason', '', 'maxlength="300"'))}</div></div></div></div>` : ''}<div class="grid3">${field('Name', inp('name', t.name))}${field('Username', inp('username', t.username, isNew ? 'autocapitalize="none"' : 'disabled'))}${field(isNew ? 'Password' : 'New password', inp('password', '', 'type="password" autocomplete="new-password"'), isNew ? 'at least 8 characters' : 'leave blank to keep')}</div>
       <div class="grid2">${field('Role', sel('role', [['staff', 'Team'], ['manager', 'Manager — can cancel invoices, void payments, deposits'], ['admin', 'Admin — everything incl. settings']], t.role))}${field('Registration no.', inp('reg_no', t.reg_no, 'placeholder="for doctors"'))}</div>
       <div><h4 style="margin-bottom:8px">Apps</h4><div class="chips"><label class="chip"><input type="checkbox" name="app.clinic" ${t.apps.includes('clinic') ? 'checked' : ''}>Clinic app</label><label class="chip"><input type="checkbox" name="app.ems" ${t.apps.includes('ems') ? 'checked' : ''}>EMS app</label></div></div>
       <div><h4 style="margin-bottom:8px">Skills</h4><div class="chips">${Object.entries(SK).map(([k, l]) => `<label class="chip"><input type="checkbox" name="sk.${k}" ${t.skills.includes(k) ? 'checked' : ''}>${esc(l)}</label>`).join('')}</div></div>
@@ -1727,8 +1734,12 @@ function memberModal(t, reload) {
       ${webBlock(t)}
       ${!isNew ? `<label class="check"><input type="checkbox" name="active" ${t.active ? 'checked' : ''}> Account active</label>` : ''}</form>`,
     actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Save</button>`,
-    onMount(el, close) { const s = el.querySelector('[data-save]'); s.onclick = () => { const v = formData(el.querySelector('[data-f]'));
-      const body = { name: v.name, username: v.username, password: v.password, role: v.role, reg_no: v.reg_no, qualification: v.qualification, web: webVal(v), active: isNew ? true : v.active, apps: Object.entries(v.app || {}).filter(([, x]) => x).map(([k]) => k), skills: Object.entries(v.sk || {}).filter(([, x]) => x).map(([k]) => k), depts: Object.entries(v.dp || {}).filter(([, x]) => x).map(([k]) => +k) };
+    onMount(el, close) {
+      if (isNew) api('/clinic/hr/recruit/offers/ready').then(r => { const os = el.querySelector('[name=offer_id]');
+        os.innerHTML = `<option value="">${r.offers.length ? 'Choose' : 'No accepted offers waiting'}</option>` + r.offers.map(o => `<option value="${o.id}">${esc(o.candidate_name)} · ${esc(o.title)} · from ${esc(fDay(o.start_date))}</option>`).join('') + (r.sup ? '<option value="none">— No offer (MD only, give the reason) —</option>' : '');
+        os.onchange = () => { const o = r.offers.find(x => x.id === +os.value); el.querySelector('[data-ovr]').hidden = os.value !== 'none'; if (o) { const nm = el.querySelector('[name=name]'); if (!nm.value) nm.value = o.candidate_name; } }; }).catch(() => {});
+      const s = el.querySelector('[data-save]'); s.onclick = () => { const v = formData(el.querySelector('[data-f]'));
+      const body = { offer_id: v.offer_id && v.offer_id !== 'none' ? +v.offer_id : null, override_reason: v.offer_id === 'none' ? v.override_reason : '', name: v.name, username: v.username, password: v.password, role: v.role, reg_no: v.reg_no, qualification: v.qualification, web: webVal(v), active: isNew ? true : v.active, apps: Object.entries(v.app || {}).filter(([, x]) => x).map(([k]) => k), skills: Object.entries(v.sk || {}).filter(([, x]) => x).map(([k]) => k), depts: Object.entries(v.dp || {}).filter(([, x]) => x).map(([k]) => +k) };
       busy(s, () => api('/clinic/team' + (isNew ? '' : '/' + t.id), { method: isNew ? 'POST' : 'PUT', body })).then(() => { close(); toast('Saved'); reload(); }).catch(() => {}); }; } });
 }
 
