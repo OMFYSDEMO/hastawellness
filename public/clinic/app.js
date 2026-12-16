@@ -79,6 +79,7 @@ function mount() {
   window.addEventListener('hashchange', route);
   route();
   if (!ME.limited) setInterval(checkAlerts, 60000);
+  setInterval(checkUpdate, 5 * 60000); document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdate(); });
 }
 const go = h => { if (location.hash === h) route(); else location.hash = h; };
 function parseHash() { const [p, q] = location.hash.replace(/^#\/?/, '').split('?'); return { parts: p.split('/').filter(Boolean), q: new URLSearchParams(q || '') }; }
@@ -169,6 +170,14 @@ function beep() {
   try { const c = new (window.AudioContext || window.webkitAudioContext)(), o = c.createOscillator(), g = c.createGain();
     o.type = 'sine'; o.frequency.value = 880; g.gain.setValueAtTime(0.0001, c.currentTime); g.gain.exponentialRampToValueAtTime(0.2, c.currentTime + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, c.currentTime + 0.6);
     o.connect(g); g.connect(c.destination); o.start(); o.stop(c.currentTime + 0.65); setTimeout(() => c.close(), 1000); } catch {}
+}
+// Staff keep the app open all day: when a new version is released, ask them to reload so they get it.
+const LOADED_V = ((document.querySelector('script[src*="/clinic/app.js"]') || {}).src || '').match(/v=(\d+)/)?.[1];
+let updShown = false;
+async function checkUpdate() {
+  if (updShown || !LOADED_V) return;
+  try { const h = await (await fetch(location.pathname, { cache: 'no-store', credentials: 'same-origin' })).text(); const v = h.match(/\/clinic\/app\.js\?v=(\d+)/)?.[1];
+    if (v && v !== LOADED_V) { updShown = true; const bar = document.createElement('div'); bar.className = 'upd-bar'; bar.innerHTML = `${icon('refresh-cw', 18)}<span>The clinic app has been updated.</span><button class="btn sm gold">Reload now</button>`; bar.querySelector('button').onclick = () => location.reload(); document.body.appendChild(bar); } } catch {}
 }
 async function checkAlerts() {
   const bar = app.querySelector('[data-alertbar]'); if (!bar) return;
@@ -553,7 +562,7 @@ function apptDetail(a, after) {
 // Reschedule (or rebook a cancelled / no-show visit): pick a day, see the free times for the clinician, tap one.
 function rescheduleModal(a, after, preset = {}) {
   const rebook = ['cancelled', 'no_show'].includes(a.status);
-  const docs = clinicians(a.dept_id);
+  const docs = clinicians(a.dept_id); if (a.doctor_id && !docs.some(t => t.id === a.doctor_id)) { const cur = B.team.find(t => t.id === a.doctor_id); docs.push(cur || { id: a.doctor_id, name: a.doctor_name || 'Current clinician' }); }
   let date = preset.date || (rebook || a.start_at.slice(0, 10) < today() ? today() : a.start_at.slice(0, 10)), pick = preset.time || null, pickDoc = preset.doctor_id !== undefined ? preset.doctor_id : a.doctor_id;
   const days = Array.from({ length: 8 }, (_, i) => addDays(today(), i));
   const dayLabel = x => x === today() ? 'Today' : x === addDays(today(), 1) ? 'Tomorrow' : D2(x, { weekday: 'short', day: 'numeric', month: 'short' });

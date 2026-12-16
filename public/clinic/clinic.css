@@ -152,3 +152,4 @@ table.attgrid td[data-cell]{cursor:pointer}table.attgrid td[data-cell]:hover{bac
 .appt.dragging{opacity:.45}
 .appt[draggable=true]{cursor:grab}
 .modal-f{flex-wrap:wrap}
+.upd-bar{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:200;display:flex;align-items:center;gap:12px;background:var(--teal-ink,#1f3134);color:#fff;padding:10px 12px 10px 16px;border-radius:14px;box-shadow:0 8px 28px rgba(0,0,0,.25);font-size:14px}
