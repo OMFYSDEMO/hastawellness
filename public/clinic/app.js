@@ -1092,7 +1092,8 @@ function leaveModal(d, staff, after) {
   modal({ title: staff ? `Leave for ${staff.name}` : 'Apply for leave',
     body: `<form data-f class="stack" style="gap:12px">${field('Type', sel('kind', kinds, 'annual'))}
       <div class="grid2">${field('From', inp('from_date', addDays(today(), 1), `type="date" ${staff ? '' : `min="${today()}"`}`))}${field('To', inp('to_date', addDays(today(), 1), 'type="date"'))}</div>
-      <div data-sick hidden class="stack" style="gap:8px">${field('If paid sick leave runs out, the extra days are', sel('sick_extra', [['annual', 'Taken from my annual leave'], ['sick_unpaid', 'Unpaid sick leave']], 'annual'))}
+      <p class="small muted" style="margin:0">Paid leave is limited to the balance shown. Any day beyond it is <b>unpaid leave</b> and is deducted from salary — this applies to everyone, including management.</p>
+      <div data-sick hidden class="stack" style="gap:8px">${field('If paid sick leave runs out, the extra days are', sel('sick_extra', [['annual', 'Taken from my annual leave (unpaid if that runs out too)'], ['sick_unpaid', 'Unpaid sick leave']], 'annual'))}
         <p class="small muted">Tell the Duty Manager before your shift, and apply here within 2 days of returning. For 3 or more days, upload a doctor's certificate — the leave cannot be approved without it.</p></div>
       ${field('Reason', inp('reason', '', 'maxlength="300" placeholder="e.g. family function"'))}</form>
       <p class="small muted">${staff ? 'Recorded on their behalf. You can approve it straight away if you are the approver.' : 'Weekly off and clinic holidays are not counted. Dr Akshara will approve or reject it — you will see the decision here.'}</p>`,
@@ -1103,9 +1104,11 @@ function leaveModal(d, staff, after) {
         if (!staff) fr.min = sick ? addDays(today(), -30) : today();
         if (sick && fr.value > today()) { fr.value = today(); to.value = today(); } };
       const s = el.querySelector('[data-save]');
-      s.onclick = () => busy(s, () => { const v = formData(f); if (v.kind !== 'sick') delete v.sick_extra; return api('/clinic/hr/leave', { method: 'POST', body: { ...v, ...(staff ? { staff_id: staff.staff_id } : {}) } }); }).then(r => {
+      s.onclick = () => busy(s, async () => { const v = formData(f); if (v.kind !== 'sick') delete v.sick_extra; const body = { ...v, ...(staff ? { staff_id: staff.staff_id } : {}) };
+        try { return await api('/clinic/hr/leave', { method: 'POST', body }); }
+        catch (e) { if (e.data && e.data.code === 'over_quota' && confirm(e.message + `\n\nSend the application with ${e.data.unpaid} unpaid day(s)?`)) return api('/clinic/hr/leave', { method: 'POST', body: { ...body, accept_unpaid: true } }); if (e.data && e.data.code === 'over_quota') { const x = new Error('Not sent.'); throw x; } throw e; } }).then(r => {
         close();
-        const sp = r.split; toast(sp ? `Sick leave: ${sp.sick} paid${sp.annual ? `, ${sp.annual} from annual leave` : ''}${sp.sick_unpaid ? `, ${sp.sick_unpaid} unpaid` : ''}` : `Applied for ${r.days} day(s)`);
+        const sp = r.split; toast(sp ? `Sick leave: ${sp.sick} paid${sp.annual ? `, ${sp.annual} from annual leave` : ''}${sp.sick_unpaid ? `, ${sp.sick_unpaid} unpaid` : ''}` : r.unpaid ? `Applied: ${r.paid} paid, ${r.unpaid} unpaid day(s)` : `Applied for ${r.days} day(s)`);
         if (r.cert_required) certModal(r.id, () => after(r)); else after(r);
       }).catch(() => {});
     } });
@@ -1154,7 +1157,7 @@ async function viewStaff(tab, q) {
         ${l.status === 'approved' && l.can_decide && l.from_date >= today() ? `<button class="btn sm quiet" data-cx="${l.id}">Cancel</button>` : ''}</div>`; }).join('') || emptyState('calendar-check', 'No leave applications.')}</div></section>`;
     MAIN.querySelector('[data-onb]').onclick = async () => { const setup = await api('/clinic/hr/month?month=' + today().slice(0, 7)); pickStaff(setup.staff, s => leaveModal(null, s, async r => { if (d.can_decide && r.can_decide !== false && confirm('Approve this leave now?')) await api(`/clinic/hr/leave/${r.id}/decide`, { method: 'POST', body: { status: 'approved', note: 'Recorded by ' + ME.name } }); route(); })); };
     MAIN.querySelectorAll('[data-cert]').forEach(b => b.onclick = () => certModal(b.dataset.cert, () => route()));
-    MAIN.querySelectorAll('[data-ok]').forEach(b => b.onclick = () => busy(b, () => api(`/clinic/hr/leave/${b.dataset.ok}/decide`, { method: 'POST', body: { status: 'approved' } })).then(() => { toast('Leave approved'); route(); }).catch(() => {}));
+    MAIN.querySelectorAll('[data-ok]').forEach(b => b.onclick = () => busy(b, () => api(`/clinic/hr/leave/${b.dataset.ok}/decide`, { method: 'POST', body: { status: 'approved' } })).then(r => { toast(r.converted ? `Approved — ${r.converted} day(s) were beyond the paid balance and are recorded as unpaid` : 'Leave approved'); route(); }).catch(() => {}));
     MAIN.querySelectorAll('[data-rej]').forEach(b => b.onclick = () => modal({ title: 'Reject leave', body: `<form data-f>${field('Reason', inp('note', '', 'maxlength="300"'))}</form>`, actions: '<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Reject</button>',
       onMount(el, close) { const s = el.querySelector('[data-save]'); s.onclick = () => busy(s, () => api(`/clinic/hr/leave/${b.dataset.rej}/decide`, { method: 'POST', body: { status: 'rejected', ...formData(el.querySelector('[data-f]')) } })).then(() => { close(); toast('Leave rejected'); route(); }).catch(() => {}); } }));
     MAIN.querySelectorAll('[data-cx]').forEach(b => b.onclick = () => busy(b, () => api(`/clinic/hr/leave/${b.dataset.cx}/cancel`, { method: 'POST', body: {} })).then(() => route()).catch(() => {}));

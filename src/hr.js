@@ -251,6 +251,7 @@ async function leaveBalance(env, staffId, s, prof) {
   return {
     annual: r2((Number(prof && prof.leave_opening) || 0) + months * (Number(s.leave_annual_per_month) || 0) - usedAnnual),
     sick: r2(Math.max(0, sickAccrued(s, prof, t) - used('sick', y))),
+    sick_raw: r2(sickAccrued(s, prof, t) - used('sick', y)),
     casual: r2((Number(s.leave_casual_per_year) || 0) - used('casual', y)),
   };
 }
@@ -269,14 +270,17 @@ async function workingDates(env, prof, from, to) {
   for (let d = from; d <= to; d = addDays(d, 1)) if (dow(d) !== (prof ? prof.weekly_off : 0) && !hol.has(d)) out.push(d);
   return out;
 }
-async function applySick(env, me, staffId, prof, from, to, reason, extra) {
+async function applySick(env, me, staffId, prof, from, to, reason, extra, acceptUnpaid) {
   const s = await settings(env), dates = await workingDates(env, prof, from, to);
   if (!dates.length) return R(400, 'Those dates are your weekly off or clinic holidays — no leave needed.');
   const bal = await leaveBalance(env, staffId, s, prof), paid = Math.floor(Math.max(0, bal.sick));
-  const plan = dates.map((d, i) => [d, i < paid ? 'sick' : extra]);
   const nExtra = Math.max(0, dates.length - paid);
   if (nExtra && !extra) return R(400, `Paid sick leave left: ${paid} day(s). Choose whether the other ${nExtra} day(s) come from annual leave or are unpaid.`);
-  if (extra === 'annual' && nExtra > bal.annual) return R(400, `Annual leave left: ${Math.max(0, bal.annual)} day(s), but ${nExtra} are needed. Choose unpaid for the extra days.`);
+  const fromAnnual = extra === 'annual' ? Math.min(nExtra, Math.floor(Math.max(0, bal.annual))) : 0;
+  const plan = dates.map((d, i) => [d, i < paid ? 'sick' : i < paid + fromAnnual ? 'annual' : 'sick_unpaid']);
+  const nUnpaid = plan.filter(x => x[1] === 'sick_unpaid').length;
+  // Beyond every paid balance the days are unpaid. Unless the applicant chose unpaid themselves, they confirm it first.
+  if (nUnpaid && extra === 'annual' && !acceptUnpaid) return R(409, `You have ${paid} paid sick day(s) and ${fromAnnual} annual leave day(s) left. The other ${nUnpaid} day(s) will be unpaid leave — salary is deducted for them.`, { code: 'over_quota', unpaid: nUnpaid });
   const groups = [];
   for (const [d, k] of plan) { const g = groups[groups.length - 1]; if (g && g.kind === k) { g.to = d; g.days++; } else groups.push({ kind: k, from: d, to: d, days: 1 }); }
   const certReq = dates.length >= CERT_DAYS ? 1 : 0, ids = [];
@@ -329,16 +333,57 @@ async function applyLeave(env, me, b, onBehalf) {
   const prof = await env.DB.prepare('SELECT * FROM cl_staff_pay WHERE staff_id=?').bind(staffId).first();
   const clash = await env.DB.prepare("SELECT id FROM cl_leave WHERE staff_id=? AND status IN ('approved','pending') AND from_date <= ? AND to_date >= ?").bind(staffId, to, from).first();
   if (clash) return R(400, 'You already have leave applied for some of these days.');
-  if (kind === 'sick') return applySick(env, me, staffId, prof, from, to, reason, ['annual', 'sick_unpaid'].includes(b.sick_extra) ? b.sick_extra : null);
-  const days = await workingDaysBetween(env, prof, from, to);
-  if (!days) return R(400, 'Those dates are your weekly off or clinic holidays — no leave needed.');
+  if (kind === 'sick') return applySick(env, me, staffId, prof, from, to, reason, ['annual', 'sick_unpaid'].includes(b.sick_extra) ? b.sick_extra : null, !!b.accept_unpaid);
+  const dates = await workingDates(env, prof, from, to);
+  if (!dates.length) return R(400, 'Those dates are your weekly off or clinic holidays — no leave needed.');
+  // Paid leave only up to the balance; any day beyond it is unpaid leave. This applies to everyone, management included.
+  let paid = dates.length;
   if (PAID_KINDS.includes(kind)) {
     const bal = await leaveBalance(env, staffId, await settings(env), prof);
-    if (days > bal[kind]) return R(400, `${KINDS[kind]} left: ${Math.max(0, bal[kind])} day(s). Apply for the rest as unpaid leave.`);
+    paid = Math.min(dates.length, Math.floor(Math.max(0, bal[kind])));
+    const extra = dates.length - paid;
+    if (extra && !b.accept_unpaid) return R(409, `${KINDS[kind]} left: ${paid} day(s). The other ${extra} day(s) will be unpaid leave — salary is deducted for them.`, { code: 'over_quota', unpaid: extra });
   }
-  const r = await env.DB.prepare('INSERT INTO cl_leave (staff_id, from_date, to_date, days, kind, reason, applied_by) VALUES (?,?,?,?,?,?,?)').bind(staffId, from, to, days, kind, reason, me.id).run();
-  await audit(env, me, 'leave.apply', 'leave', r.meta.last_row_id, `${staffId} ${kind} ${from}–${to} (${days} d)`);
-  return OK({ id: r.meta.last_row_id, days });
+  const plan = dates.map((d, i) => [d, i < paid ? kind : 'unpaid']);
+  const groups = [];
+  for (const [d, k] of plan) { const g = groups[groups.length - 1]; if (g && g.kind === k) { g.to = d; g.days++; } else groups.push({ kind: k, from: d, to: d, days: 1 }); }
+  const ids = [];
+  for (const g of groups) {
+    const why = g.kind === kind ? reason : kind === 'unpaid' ? reason : `Beyond the paid ${KINDS[kind].toLowerCase()} balance: ${reason}`;
+    const r = await env.DB.prepare('INSERT INTO cl_leave (staff_id, from_date, to_date, days, kind, reason, applied_by, group_id) VALUES (?,?,?,?,?,?,?,?)')
+      .bind(staffId, g.from, g.to, g.days, g.kind, why.slice(0, 300), me.id, groups.length > 1 ? ids[0] || null : null).run();
+    ids.push(r.meta.last_row_id);
+    await audit(env, me, 'leave.apply', 'leave', r.meta.last_row_id, `${staffId} ${g.kind} ${g.from}–${g.to} (${g.days} d)`);
+  }
+  if (groups.length > 1) await env.DB.prepare('UPDATE cl_leave SET group_id=? WHERE id=?').bind(ids[0], ids[0]).run();
+  return OK({ id: ids[0], ids, days: dates.length, paid: paid, unpaid: dates.length - paid, kind });
+}
+
+// At approval the balance is checked again (it may have changed since the application): any day of a paid
+// application beyond what is left is turned into unpaid leave. Returns how many days were converted.
+async function enforceQuota(env, me, l) {
+  if (!PAID_KINDS.includes(l.kind)) return 0;
+  const s = await settings(env);
+  const prof = await env.DB.prepare('SELECT * FROM cl_staff_pay WHERE staff_id=?').bind(l.staff_id).first();
+  const bal = await leaveBalance(env, l.staff_id, s, prof);      // counts this application already
+  const left = (l.kind === 'sick' ? bal.sick_raw : bal[l.kind]) + l.days;   // what was left before this application
+  const allowed = Math.min(l.days, Math.floor(Math.max(0, left)));
+  if (allowed >= l.days) return 0;
+  const unpaidKind = l.kind === 'sick' ? 'sick_unpaid' : 'unpaid';
+  const why = `Beyond the paid ${KINDS[l.kind].toLowerCase()} balance at approval: ${l.reason || ''}`.slice(0, 300);
+  if (!allowed) {
+    await env.DB.prepare('UPDATE cl_leave SET kind=?, reason=? WHERE id=?').bind(unpaidKind, why, l.id).run();
+    await audit(env, me, 'leave.to_unpaid', 'leave', l.id, `${l.staff_id} ${l.kind} ${l.from_date}–${l.to_date}: no paid ${l.kind} left — recorded as unpaid`);
+    return l.days;
+  }
+  const dates = await workingDates(env, prof, l.from_date, l.to_date);
+  if (dates.length <= allowed) return 0;
+  const over = dates.length - allowed;
+  await env.DB.prepare('UPDATE cl_leave SET to_date=?, days=?, group_id=COALESCE(group_id, id) WHERE id=?').bind(dates[allowed - 1], allowed, l.id).run();
+  await env.DB.prepare('INSERT INTO cl_leave (staff_id, from_date, to_date, days, kind, reason, applied_by, group_id, cert_required, cert_key, cert_name, cert_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+    .bind(l.staff_id, dates[allowed], l.to_date, over, unpaidKind, why, l.applied_by, l.group_id || l.id, l.cert_required || 0, l.cert_key || null, l.cert_name || null, l.cert_type || null).run();
+  await audit(env, me, 'leave.to_unpaid', 'leave', l.id, `${l.staff_id} ${l.kind} ${l.from_date}–${l.to_date}: ${allowed} paid, ${over} turned into unpaid (beyond balance at approval)`);
+  return over;
 }
 async function decideLeave(env, me, id, b) {
   const l = await env.DB.prepare('SELECT * FROM cl_leave WHERE id=?').bind(id).first();
@@ -348,9 +393,16 @@ async function decideLeave(env, me, id, b) {
   if (!st) return R(400, 'Approve or reject.');
   if (st === 'approved' && l.cert_required && !l.cert_key) return R(400, 'A medical certificate is needed for 3 or more days of sick leave. Ask the staff member to upload it first.');
   if (st === 'rejected' && clean(b.note, 300).length < 3) return R(400, 'Give a reason for rejecting.');
-  await env.DB.prepare('UPDATE cl_leave SET status=?, decided_by=?, decided_by_name=?, decided_at=?, decision_note=? WHERE id=?').bind(st, me.id, me.name, nowIso(), nz(clean(b.note, 300)), id).run();
-  await audit(env, me, 'leave.' + st, 'leave', id, `${l.staff_id} ${l.kind} ${l.from_date}–${l.to_date}`);
-  return OK();
+  // One application can be several rows (paid days + unpaid days): decide them together.
+  const rows = l.group_id ? ((await env.DB.prepare("SELECT * FROM cl_leave WHERE group_id=? AND status='pending' ORDER BY from_date").bind(l.group_id).all()).results || []) : [l];
+  let converted = 0;
+  if (st === 'approved') for (const r of rows) converted += await enforceQuota(env, me, r);
+  const gid = l.group_id || (converted ? l.id : null);
+  const note = nz(clean(b.note, 300));
+  if (gid) await env.DB.prepare("UPDATE cl_leave SET status=?, decided_by=?, decided_by_name=?, decided_at=?, decision_note=? WHERE (group_id=? OR id=?) AND status='pending'").bind(st, me.id, me.name, nowIso(), note, gid, l.id).run();
+  else await env.DB.prepare('UPDATE cl_leave SET status=?, decided_by=?, decided_by_name=?, decided_at=?, decision_note=? WHERE id=?').bind(st, me.id, me.name, nowIso(), note, id).run();
+  await audit(env, me, 'leave.' + st, 'leave', id, `${l.staff_id} ${l.kind} ${l.from_date}–${l.to_date}${rows.length > 1 ? ` (+${rows.length - 1} linked)` : ''}`);
+  return OK({ converted });
 }
 
 /* ---------------- manual attendance ---------------- */
