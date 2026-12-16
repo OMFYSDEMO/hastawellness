@@ -455,8 +455,9 @@ async function viewAppointments(d, deptFilter, v) {
       ${ems.length ? `<div class="cal-col">${Array.from({ length: rows }, (_, i) => `<div class="cal-slot closed${i % 4 ? '' : ' hr'}" style="cursor:default"></div>`).join('')}
         ${lanes(ems).map(e => `<div class="appt ${emsCls(e)}" data-ems="${e.id}" style="--c:${EMS_C};top:${top(e.start_at)}px;height:${Math.max(px - 2, e.minutes / 15 * px - 3)}px;left:calc(${e._lane / e._lanes * 100}% + 3px);right:auto;width:calc(${100 / e._lanes}% - 6px)">
           <b>${esc(fTime(e.start_at))} ${esc(e.client_name)}</b><span>${esc(EMS_KIND[e.kind] || 'EMS')}${e.trainer_name ? ' · ' + esc(e.trainer_name) : ''}</span><span>${esc(EMS_ST[e.status])}</span></div>`).join('')}</div>` : ''}
-    </div><p class="small muted" style="margin-top:10px">Click an empty slot to book with that clinician. Clinicians appear here once they are given departments in Settings → Team.</p>`;
+    </div><p class="small muted" style="margin-top:10px">Click an empty slot to book with that clinician. Drag an appointment to move it. Clinicians appear here once they are given departments in Settings → Team.</p>`;
   wireCalHead('day', d, deptId);
+  wireDrag(appointments, s2 => ({ date: d, time: s2.dataset.t, doctor_id: +s2.parentElement.dataset.col || null }));
   MAIN.querySelectorAll('.cal-slot:not(.closed)').forEach(s => s.onclick = () => { const col = +s.parentElement.dataset.col; const docDepts = col ? (B.team.find(t => t.id === col) || {}).depts || [] : []; apptModal({ start_at: `${d}T${s.dataset.t}`, doctor_id: col || null, dept_id: deptId || (docDepts.length === 1 ? docDepts[0] : null) }, () => route()); });
   MAIN.querySelectorAll('[data-open]').forEach(el => el.onclick = () => apptDetail(appointments.find(a => a.id === +el.dataset.open), () => route()));
   MAIN.querySelectorAll('[data-ems]').forEach(el => el.onclick = () => emsDetail(ems.find(e => e.id === +el.dataset.ems), () => route()));
@@ -489,8 +490,9 @@ async function viewWeek(d, deptFilter) {
         ${lanes(shown.filter(a => a.start_at.startsWith(x))).map(a => a._ems ? `<div class="appt ${emsCls(a)}" data-ems="${a.id}" title="${esc(`${fTime(a.start_at)} ${a.client_name} · ${EMS_KIND[a.kind] || 'EMS'} · ${EMS_ST[a.status]}`)}" style="--c:${EMS_C};top:${top(a.start_at)}px;height:${Math.max(px - 2, a.minutes / 15 * px - 3)}px;left:calc(${a._lane / a._lanes * 100}% + 3px);right:auto;width:calc(${100 / a._lanes}% - 6px)">
           <b>${esc(fTime(a.start_at))} ${esc(a.client_name)}</b><span>EMS${a.trainer_name ? ' · ' + esc(a.trainer_name) : ''}</span></div>` : `<div class="appt st-${a.status}" data-open="${a.id}" title="${esc(`${fTime(a.start_at)} ${a.patient_name} · ${a.doctor_name || 'no clinician'} · ${ST[a.status]}`)}" style="--c:${esc(a.dept_colour || '#34595e')};top:${top(a.start_at)}px;height:${Math.max(px - 2, a.minutes / 15 * px - 3)}px;left:calc(${a._lane / a._lanes * 100}% + 3px);right:auto;width:calc(${100 / a._lanes}% - 6px)">
           <b>${esc(fTime(a.start_at))} ${esc(a.patient_name)}</b><span>${esc(a.doctor_name || a.dept_name || '')}</span></div>`).join('')}</div>`; }).join('')}
-    </div><p class="small muted" style="margin-top:10px">Click a day's heading to see it by clinician. Click an empty slot to book at that time.</p>`;
+    </div><p class="small muted" style="margin-top:10px">Click a day's heading to see it by clinician. Click an empty slot to book at that time. Drag an appointment to move it.</p>`;
   wireCalHead('week', d, deptId);
+  wireDrag(appointments, s2 => ({ date: s2.parentElement.dataset.day, time: s2.dataset.t }));
   MAIN.querySelectorAll('.cal-slot:not(.closed)').forEach(s2 => s2.onclick = () => apptModal({ start_at: `${s2.parentElement.dataset.day}T${s2.dataset.t}`, dept_id: deptId }, () => route()));
   MAIN.querySelectorAll('[data-open]').forEach(el => el.onclick = () => apptDetail(appointments.find(a => a.id === +el.dataset.open), () => route()));
   MAIN.querySelectorAll('[data-ems]').forEach(el => el.onclick = () => emsDetail(ems.find(e => e.id === +el.dataset.ems), () => route()));
@@ -528,15 +530,16 @@ function apptDetail(a, after) {
       <dt>When</dt><dd>${esc(fLong(a.start_at.slice(0, 10)))}, ${esc(fTime(a.start_at))} · ${a.minutes} min</dd><dt>Department</dt><dd>${deptTag(a.dept_id)}</dd>
       <dt>Clinician</dt><dd>${esc(a.doctor_name || '—')}${a.assistant_name ? ` · assisted by ${esc(a.assistant_name)}` : ''}</dd><dt>Room</dt><dd>${esc(a.room_name || '—')}</dd>
       ${a.reason ? `<dt>Reason</dt><dd>${esc(a.reason)}</dd>` : ''}${a.planned_items.length ? `<dt>Planned</dt><dd>${a.planned_items.map(x => esc((CAT || []).find(i => i.id === x.item_id)?.name || 'item') + (x.qty > 1 ? ' × ' + x.qty : '')).join(', ')}</dd>` : ''}
-      ${a.notes ? `<dt>Notes</dt><dd>${esc(a.notes)}</dd>` : ''}<dt>Status</dt><dd>${st(a.status)} ${a.closure ? st(a.closure) : ''}${a.invoice_no ? ` <a href="#/invoice/${a.invoice_id}" data-close>${esc(a.invoice_no)}</a>` : a.invoice_id ? ` <a href="#/invoice/${a.invoice_id}" data-close>draft invoice</a>` : ''}${a.closure_note ? `<div class="small muted">${esc(a.closure_note)}</div>` : ''}</dd></dl>
+      ${a.notes ? `<dt>Notes</dt><dd>${esc(a.notes)}</dd>` : ''}${a.resched_count ? `<dt>Moved</dt><dd>${a.resched_count} time${a.resched_count > 1 ? 's' : ''} · last from ${esc(fLong(a.resched_from.slice(0, 10)))}, ${esc(fTime(a.resched_from))} (asked by ${esc(a.resched_by === 'patient' ? 'the patient' : 'the clinic')}${a.resched_reason ? ': ' + esc(a.resched_reason) : ''})</dd>` : ''}<dt>Status</dt><dd>${st(a.status)} ${a.closure ? st(a.closure) : ''}${a.invoice_no ? ` <a href="#/invoice/${a.invoice_id}" data-close>${esc(a.invoice_no)}</a>` : a.invoice_id ? ` <a href="#/invoice/${a.invoice_id}" data-close>draft invoice</a>` : ''}${a.closure_note ? `<div class="small muted">${esc(a.closure_note)}</div>` : ''}</dd></dl>
       ${a.medical_alert ? `<div class="alertline" style="margin-top:12px">${icon('alert-triangle', 16)}${esc(a.medical_alert)}</div>` : ''}`,
-    actions: `${isClin() && ['arrived', 'in_treatment', 'completed'].includes(a.status) ? `<button class="btn ghost" data-note>${icon('file-text', 16)}Notes</button>` : ''}${!closed || canManage() ? `<button class="btn quiet" data-edit>${icon('pencil', 16)}Edit / reschedule</button>` : ''}
+    actions: `${isClin() && ['arrived', 'in_treatment', 'completed'].includes(a.status) ? `<button class="btn ghost" data-note>${icon('file-text', 16)}Notes</button>` : ''}${a.status === 'booked' || (canManage() && ['arrived', 'in_treatment'].includes(a.status)) ? `<button class="btn ghost" data-move>${icon('calendar-days', 16)}Reschedule</button>` : ''}${['cancelled', 'no_show'].includes(a.status) ? `<button class="btn ghost" data-move>${icon('calendar-plus', 16)}Rebook</button>` : ''}${!closed || canManage() ? `<button class="btn quiet" data-edit>${icon('pencil', 16)}Edit details</button>` : ''}
       ${!closed ? '<button class="btn quiet" data-ns>No-show</button><button class="btn quiet" data-cx>Cancel</button>' : ''}
       ${a.status === 'completed' && !a.closure ? `<button class="btn ghost" data-pkg>${icon('package', 16)}Use package</button><button class="btn gold" data-bill>${icon('receipt', 16)}Bill</button>` : ''}
       ${next ? `<button class="btn" data-next="${next[0]}">${next[1]}</button>` : ''}`,
     onMount(el, close) {
       const set = (s, msg) => apptStatus(a, s).then(() => { close(); toast(msg); s === 'completed' ? closeVisitModal(a, after) : after(); }).catch(e => e.message !== 'cancelled' && toast(e.message, true));
       el.querySelector('[data-edit]') && (el.querySelector('[data-edit]').onclick = () => { close(); apptModal(a, after); });
+      el.querySelector('[data-move]') && (el.querySelector('[data-move]').onclick = () => { close(); rescheduleModal(a, after); });
       el.querySelector('[data-note]') && (el.querySelector('[data-note]').onclick = () => { close(); noteModal({ patient_id: a.patient_id, appointment_id: a.id, dept_id: a.dept_id, patient_name: a.patient_name }, after); });
       el.querySelector('[data-ns]') && (el.querySelector('[data-ns]').onclick = () => set('no_show', 'Marked as no-show'));
       el.querySelector('[data-cx]') && (el.querySelector('[data-cx]').onclick = () => confirm('Cancel this appointment?') && set('cancelled', 'Appointment cancelled'));
@@ -544,6 +547,86 @@ function apptDetail(a, after) {
       el.querySelector('[data-bill]') && (el.querySelector('[data-bill]').onclick = () => { close(); billVisit(a); });
       el.querySelector('[data-pkg]') && (el.querySelector('[data-pkg]').onclick = () => { close(); redeemModal(a.patient_id, a, after); });
     },
+  });
+}
+
+// Reschedule (or rebook a cancelled / no-show visit): pick a day, see the free times for the clinician, tap one.
+function rescheduleModal(a, after, preset = {}) {
+  const rebook = ['cancelled', 'no_show'].includes(a.status);
+  const docs = clinicians(a.dept_id);
+  let date = preset.date || (rebook || a.start_at.slice(0, 10) < today() ? today() : a.start_at.slice(0, 10)), pick = preset.time || null, pickDoc = preset.doctor_id !== undefined ? preset.doctor_id : a.doctor_id;
+  const days = Array.from({ length: 8 }, (_, i) => addDays(today(), i));
+  const dayLabel = x => x === today() ? 'Today' : x === addDays(today(), 1) ? 'Tomorrow' : D2(x, { weekday: 'short', day: 'numeric', month: 'short' });
+  modal({ title: `${rebook ? 'Rebook' : 'Reschedule'} · ${a.patient_name}`, wide: true,
+    body: `<form data-f class="stack" style="gap:14px">
+      <p class="small muted" style="margin:0">${rebook ? `Was ${esc(fLong(a.start_at.slice(0, 10)))}, ${esc(fTime(a.start_at))} (${esc(ST[a.status])}). A new appointment is made; the old one stays on record.` : `Now: <b>${esc(fLong(a.start_at.slice(0, 10)))}, ${esc(fTime(a.start_at))}</b> · ${a.minutes} min · ${esc(a.doctor_name || 'no clinician')}${a.resched_count ? ` · moved ${a.resched_count} time${a.resched_count > 1 ? 's' : ''} before` : ''}`}</p>
+      <div class="chips"><label class="chip"><input type="radio" name="by" value="patient" ${preset.by !== 'clinic' ? 'checked' : ''}>Patient asked</label><label class="chip"><input type="radio" name="by" value="clinic" ${preset.by === 'clinic' ? 'checked' : ''}>Clinic needs to move it</label>
+        <input class="in" name="reason" maxlength="200" placeholder="Reason (optional)" style="flex:1;min-width:180px"></div>
+      <div class="grid3">${field('Clinician', sel('doctor_id', [['', 'No clinician'], ['any', 'Any free clinician'], ...docs.map(t => [t.id, t.name])], pickDoc || ''))}${field('Room / chair', sel('room_id', [['', '—'], ...B.rooms.filter(r => r.active).map(r => [r.id, r.name])], a.room_id || ''))}${field('Length (minutes)', inp('minutes', a.minutes, 'type="number" min="5" max="480" step="5"'))}</div>
+      <div><div class="chips" data-days>${days.map(x => `<button type="button" class="chip${x === date ? ' on' : ''}" data-day="${x}">${esc(dayLabel(x))}</button>`).join('')}<input class="in" type="date" data-date value="${date}" min="${today()}" style="width:auto"></div></div>
+      <div data-slots class="stack" style="gap:8px"></div>
+      <details><summary class="small">A time that isn't listed (outside hours or double-booking a free room)</summary><div class="grid2" style="margin-top:8px">${field('Time', sel('other_time', [['', 'Choose'], ...TIMES.map(t => [t, fTime(t)])], ''))}</div></details></form>`,
+    actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn gold" data-save>${icon('calendar-check', 18)}${rebook ? 'Rebook' : 'Move appointment'}</button>`,
+    onMount(el, close) {
+      const f = el.querySelector('[data-f]'), box = el.querySelector('[data-slots]');
+      let anyDocs = null;
+      const load = async () => {
+        box.innerHTML = '<p class="small muted">Finding free times…</p>';
+        const v = formData(f);
+        const qs = new URLSearchParams({ date, minutes: v.minutes || a.minutes, dept_id: a.dept_id, doctor_id: v.doctor_id || '', room_id: v.room_id || '', assistant_id: a.assistant_id || '', patient_id: a.patient_id, exclude: rebook ? 0 : a.id });
+        try {
+          const r = await api('/clinic/appointments/slots?' + qs);
+          anyDocs = r.doctors;
+          if (pick && !r.slots.some(x => x.t === pick)) pick = null;
+          box.innerHTML = r.slots.length ? `<div class="small muted">Free on ${esc(fLong(date))} (${esc(fTime(r.open))}–${esc(fTime(r.close))}) — tap a time:</div>
+            <div class="chips">${r.slots.map(x => `<button type="button" class="chip${x.t === pick ? ' on' : ''}" data-t="${x.t}">${esc(fTime(x.t))}${x.doctors ? ` <small>${x.doctors.length}</small>` : ''}</button>`).join('')}</div><div data-docpick></div>`
+            : `<p class="small" style="color:var(--alert)">No free time that day for this clinician${v.room_id ? ', room' : ''} and length. Try another day, another clinician, or no room.</p>`;
+          box.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { pick = b.dataset.t; f.other_time.value = ''; box.querySelectorAll('[data-t]').forEach(x => x.classList.toggle('on', x === b)); showDocPick(r.slots.find(x => x.t === pick)); });
+          if (pick) showDocPick(r.slots.find(x => x.t === pick));
+        } catch (e) { box.innerHTML = `<p class="small" style="color:var(--alert)">${esc(e.message)}</p>`; }
+      };
+      const showDocPick = slot => { const dp = box.querySelector('[data-docpick]'); if (!dp) return;
+        if (!slot || !slot.doctors) { dp.innerHTML = ''; return; }
+        dp.innerHTML = field('Clinician free at ' + fTime(slot.t), `<select class="in" name="any_doc">${slot.doctors.map(id => `<option value="${id}">${esc((anyDocs.find(d => d.id === id) || {}).name || '#' + id)}</option>`).join('')}</select>`); };
+      el.querySelectorAll('[data-day]').forEach(b => b.onclick = () => { date = b.dataset.day; el.querySelector('[data-date]').value = date; el.querySelectorAll('[data-day]').forEach(x => x.classList.toggle('on', x === b)); load(); });
+      el.querySelector('[data-date]').onchange = e => { if (!e.target.value) return; date = e.target.value; el.querySelectorAll('[data-day]').forEach(x => x.classList.toggle('on', x.dataset.day === date)); load(); };
+      f.doctor_id.onchange = load; f.room_id.onchange = load; f.minutes.onchange = load;
+      f.other_time.onchange = () => { if (f.other_time.value) { pick = null; box.querySelectorAll('[data-t]').forEach(x => x.classList.remove('on')); } };
+      load();
+      const save = el.querySelector('[data-save]');
+      const submit = (extra = {}) => {
+        const v = formData(f), t = v.other_time || pick;
+        if (!t) return toast('Tap a free time (or choose one below).', true);
+        let doc = v.doctor_id === 'any' ? (v.any_doc || '') : v.doctor_id;
+        if (v.doctor_id === 'any' && !doc) return toast('Choose the clinician.', true);
+        const body = { by: v.by, reason: v.reason, start_at: `${date}T${t}`, doctor_id: doc ? +doc : null, room_id: v.room_id ? +v.room_id : null, minutes: +v.minutes || a.minutes, ...extra };
+        busy(save, () => api(`/clinic/appointments/${a.id}/move`, { method: 'POST', body }), true).then(() => { close(); movedNotice(a, body.start_at, doc ? +doc : null, rebook, after); })
+          .catch(e => { if (e.data && e.data.code === 'hours' && confirm(e.message + ' Book it anyway?')) submit({ outside_hours: true }); else toast(e.message, true); });
+      };
+      save.onclick = () => submit();
+    } });
+}
+function movedNotice(a, start, docId, rebook, after) {
+  const doc = docId ? (B.team.find(t => t.id === docId) || {}).name : '';
+  const when = `${fLong(start.slice(0, 10))} at ${fTime(start)}`;
+  const msg = `Hello ${first(a.patient_name)}, your appointment at Hasta Wellness${doc ? ' with ' + doc : ''} is ${rebook ? 'booked' : 'now moved to'} ${when}. Please reply to confirm, or call us if you need another time. — Hasta Wellness, Kazhakkoottam`;
+  modal({ title: rebook ? 'Rebooked' : 'Appointment moved', body: `<p>${esc(a.patient_name)} — <b>${esc(when)}</b>${doc ? ' with ' + esc(doc) : ''}.</p><p class="small muted">Let the patient know:</p>`,
+    actions: `<button class="btn ghost" data-close>Done</button>${a.patient_phone ? `<a class="btn gold" target="_blank" rel="noopener" href="${wa(a.patient_phone, msg)}" data-close>${icon('message-circle', 18)}WhatsApp the patient</a>` : ''}`,
+    onMount(el) { el.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => after && after())); } });
+}
+// Drag a booked appointment to another time (and, in the day view, another clinician's column).
+function wireDrag(appointments, target) {
+  const can = a => a && (a.status === 'booked' || (canManage() && ['arrived', 'in_treatment'].includes(a.status)));
+  let dragId = null;
+  MAIN.querySelectorAll('[data-open]').forEach(el => { const a = appointments.find(x => x.id === +el.dataset.open); if (!can(a)) return;
+    el.draggable = true; el.title = (el.title ? el.title + ' · ' : '') + 'Drag to move';
+    el.addEventListener('dragstart', e => { dragId = a.id; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(a.id)); el.classList.add('dragging'); });
+    el.addEventListener('dragend', () => { el.classList.remove('dragging'); MAIN.querySelectorAll('.cal-slot.drop').forEach(x => x.classList.remove('drop')); }); });
+  MAIN.querySelectorAll('.cal-slot').forEach(s2 => {
+    s2.addEventListener('dragover', e => { if (dragId) { e.preventDefault(); s2.classList.add('drop'); } });
+    s2.addEventListener('dragleave', () => s2.classList.remove('drop'));
+    s2.addEventListener('drop', e => { e.preventDefault(); s2.classList.remove('drop'); const a = appointments.find(x => x.id === dragId); dragId = null; if (!a) return;
+      const t = target(s2); rescheduleModal(a, () => route(), { date: t.date, time: t.time, doctor_id: t.doctor_id !== undefined ? t.doctor_id : a.doctor_id }); });
   });
 }
 

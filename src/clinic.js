@@ -130,17 +130,17 @@ function shell(base) {
 <title>Hasta Clinic</title>
 <link rel="icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=12">
-<link rel="modulepreload" href="/clinic/app.js?v=59"><link rel="modulepreload" href="/ems/core.js?v=15">
+<link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=14">
+<link rel="modulepreload" href="/clinic/app.js?v=60"><link rel="modulepreload" href="/ems/core.js?v=15">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/clinic/app.js?v=59"></script></body></html>`;
+<script type="module" src="/clinic/app.js?v=60"></script></body></html>`;
 }
 
 // Attendance screen for the clinic desktop: shows the rotating clock-in QR code.
 function kioskShell(base) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><meta name="ems-base" content="${h(base)}"><title>Staff attendance · Hasta</title>
-<link rel="icon" href="/favicon.ico"><link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=12">
+<link rel="icon" href="/favicon.ico"><link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=14">
 </head><body class="kiosk-body"><div id="kiosk" class="kiosk"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
 <script type="module" src="/clinic/kiosk.js?v=1"></script></body></html>`;
 }
@@ -266,6 +266,8 @@ async function route(request, env, url, p, base) {
   if (p === '/appointments' && m === 'POST') return done(await saveAppointment(env, me, null, b));
   if ((r = p.match(/^\/appointments\/(\d+)$/)) && m === 'PUT') return done(await saveAppointment(env, me, +r[1], b));
   if ((r = p.match(/^\/appointments\/(\d+)\/status$/)) && m === 'POST') return done(await setStatus(env, me, +r[1], b));
+  if (p === '/appointments/slots' && m === 'GET') return done(await freeSlots(env, url.searchParams));
+  if ((r = p.match(/^\/appointments\/(\d+)\/move$/)) && m === 'POST') return done(await moveAppointment(env, me, +r[1], b));
   if ((r = p.match(/^\/appointments\/(\d+)\/no-charge$/)) && m === 'POST') return done(await noCharge(env, me, +r[1], b));
 
   // Billing
@@ -756,6 +758,71 @@ async function clash(env, id, field, value, start, minutes) {
     WHERE a.${field}=? AND a.id != ? AND a.status NOT IN ('cancelled','no_show') AND substr(a.start_at,1,10)=?`).bind(value, id || 0, start.slice(0, 10)).all();
   return (results || []).find(a => a.start_at < end && addMin(a.start_at, a.minutes) > start) || null;
 }
+// ---- Rescheduling ----
+// Free start times on a day for an appointment of a given length: the clinician, room, assistant and patient must all
+// be free. doctor_id 'any' lists, for each time, the clinicians of the department who are free then.
+async function freeSlots(env, q) {
+  const date = q.get('date'), minutes = Math.min(480, Math.max(5, parseInt(q.get('minutes'), 10) || 30));
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return R(400, 'Choose the date.');
+  const exclude = parseInt(q.get('exclude'), 10) || 0, dept = parseInt(q.get('dept_id'), 10) || null;
+  const want = { doctor_id: q.get('doctor_id'), room_id: parseInt(q.get('room_id'), 10) || null, assistant_id: parseInt(q.get('assistant_id'), 10) || null, patient_id: parseInt(q.get('patient_id'), 10) || null };
+  const { results } = await env.DB.prepare("SELECT id, start_at, minutes, doctor_id, room_id, assistant_id, patient_id FROM cl_appointments WHERE substr(start_at,1,10)=? AND id != ? AND status NOT IN ('cancelled','no_show')").bind(date, exclude).all();
+  const busy = results || [];
+  const toMin = t => +t.slice(0, 2) * 60 + +t.slice(3, 5);
+  const iv = a => [toMin(a.start_at.slice(11, 16)), toMin(a.start_at.slice(11, 16)) + a.minutes];
+  const freeFor = (fld, val, s, e) => !val || !busy.some(a => a[fld] === val && (([x, y]) => x < e && y > s)(iv(a)));
+  let docs = null;
+  if (want.doctor_id === 'any' && dept) {
+    const { results: d } = await env.DB.prepare(`SELECT s.id, s.name FROM ems_staff s JOIN cl_staff_depts sd ON sd.staff_id=s.id AND sd.dept_id=? WHERE s.active=1
+      AND NOT EXISTS (SELECT 1 FROM hr_inductions hi WHERE hi.staff_id=s.id AND hi.signed_off_at IS NULL) ORDER BY s.name`).bind(dept).all();
+    docs = d || [];
+  }
+  const docId = docs ? null : parseInt(want.doctor_id, 10) || null;
+  const [open, close] = HOURS[new Date(date + 'T00:00:00Z').getUTCDay()];
+  const nowT = date === today() ? toMin(nowLocalTime()) : 0;
+  const slots = [];
+  for (let s = toMin(open); s + minutes <= toMin(close); s += 15) {
+    if (s < nowT) continue;
+    const e = s + minutes;
+    if (!freeFor('room_id', want.room_id, s, e) || !freeFor('assistant_id', want.assistant_id, s, e) || !freeFor('patient_id', want.patient_id, s, e)) continue;
+    const t = String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+    if (docs) { const free = docs.filter(d => freeFor('doctor_id', d.id, s, e)); if (free.length) slots.push({ t, doctors: free.map(d => d.id) }); }
+    else if (freeFor('doctor_id', docId, s, e)) slots.push({ t });
+  }
+  return OK({ date, open, close, slots, doctors: docs });
+}
+const nowLocalTime = () => new Date(Date.now() + 330 * 60000).toISOString().slice(11, 16);
+
+// Move a booked visit to a new time (and optionally clinician / room), or rebook a cancelled / no-show visit as a new one.
+async function moveAppointment(env, me, id, b) {
+  const a = await env.DB.prepare('SELECT * FROM cl_appointments WHERE id=?').bind(id).first();
+  if (!a) return R(404, 'Not found.');
+  const who = ['patient', 'clinic'].includes(b.by) ? b.by : null;
+  if (!who) return R(400, 'Say who asked for the change (the patient or the clinic).');
+  const reason = clean(b.reason, 200);
+  const body = { patient_id: a.patient_id, dept_id: b.dept_id || a.dept_id, doctor_id: b.doctor_id !== undefined ? b.doctor_id : a.doctor_id,
+    assistant_id: b.assistant_id !== undefined ? b.assistant_id : a.assistant_id, room_id: b.room_id !== undefined ? b.room_id : a.room_id,
+    start_at: b.start_at, minutes: b.minutes || a.minutes, reason: a.reason, notes: a.notes, planned_items: parse(a.planned_items, []), outside_hours: b.outside_hours };
+  if (!isLocal(b.start_at)) return R(400, 'Choose the new date and time.');
+  if (b.start_at.slice(0, 10) < today() || (b.start_at.slice(0, 10) === today() && b.start_at.slice(11, 16) < nowLocalTime() && !canManage(me))) return R(400, 'That time has passed.');
+  if (['cancelled', 'no_show'].includes(a.status)) {
+    const r = await saveAppointment(env, me, null, body);
+    if (r[0] !== 200) return r;
+    const nid = r[2].id;
+    await env.DB.prepare('UPDATE cl_appointments SET rebooked_from=?, resched_by=?, resched_reason=? WHERE id=?').bind(id, who, nz(reason), nid).run();
+    await audit(env, me, 'appt.rebook', 'appointment', nid, `Rebooked from #${id} (${a.status}) ${a.start_at} → ${b.start_at}; asked by ${who}${reason ? ': ' + reason : ''}`);
+    return OK({ id: nid, rebooked: true });
+  }
+  if (a.status !== 'booked' && !canManage(me)) return R(400, 'The patient has already arrived for this visit. Ask a manager to move it.');
+  if (a.status === 'completed') return R(400, 'This visit is completed and cannot be moved.');
+  if (a.start_at === b.start_at && String(body.doctor_id || '') === String(a.doctor_id || '') && String(body.room_id || '') === String(a.room_id || '')) return R(400, 'Nothing changed.');
+  const r = await saveAppointment(env, me, id, body);
+  if (r[0] !== 200) return r;
+  if (a.start_at !== b.start_at) await env.DB.prepare('UPDATE cl_appointments SET resched_count=resched_count+1, resched_by=?, resched_reason=?, resched_from=? WHERE id=?').bind(who, nz(reason), a.start_at, id).run();
+  await audit(env, me, 'appt.move', 'appointment', id, `${a.start_at} → ${b.start_at}; asked by ${who}${reason ? ': ' + reason : ''}`);
+  return OK({ id });
+}
+
 async function saveAppointment(env, me, id, b) {
   const old = id ? await env.DB.prepare('SELECT * FROM cl_appointments WHERE id=?').bind(id).first() : null;
   if (id && !old) return R(404, 'Not found.');
