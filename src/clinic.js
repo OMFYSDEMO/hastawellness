@@ -1239,13 +1239,25 @@ async function recordPayment(env, me, b) {
   if (!(amount > 0 && amount < 10000000)) return R(400, 'Enter the amount received.');
   if (!mode) return R(400, 'Choose how it was paid.');
   // The finance company only applies to finance payments (the form's hidden field defaults to Fibe).
-  const reference = clean(b.reference, 80), lender = b.mode === 'finance' ? clean(b.lender, 60) : '';
+  let reference = clean(b.reference, 80).replace(/\s+/g, ''); const lender = b.mode === 'finance' ? clean(b.lender, 60) : '';
+  // A UPI transaction reference (UTR) is 12 digits. Letters added in front (to get past the duplicate check) are refused.
+  if (mode === 'upi' && reference && !/^\d{12}$/.test(reference)) return R(400, 'The UPI reference (UTR) is the 12-digit number in the payment app, digits only. If it was already entered, don\'t change it — see the existing payment.');
   if (mode !== 'cash' && reference.length < 4) return R(400, mode === 'card' ? 'Enter the POS slip / approval number.' : mode === 'upi' ? 'Enter the UPI transaction reference (UTR).' : mode === 'finance' ? 'Enter the loan or disbursement reference.' : 'Enter the bank transfer reference.');
   if (mode === 'finance' && !lender) return R(400, 'Enter the finance company (for example, Fibe).');
   const paidOn = isDate(b.paid_on) && b.paid_on <= today() ? b.paid_on : today();
   if (reference && mode !== 'cash') {
-    const dup = await env.DB.prepare('SELECT id FROM cl_payments WHERE mode=? AND reference=? AND voided=0').bind(mode, reference).first();
-    if (dup) return R(400, 'A payment with this reference is already recorded. Check it has not been entered twice.');
+    // Same reference = same money. Compared ignoring spaces, case and letters added in front ("X634…" = "634…").
+    const core = x => String(x).toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^X+/, '');
+    const digits = core(reference);
+    const { results: cands } = await env.DB.prepare(`SELECT y.id, y.paid_on, y.amount, y.reference, pt.name, (SELECT COALESCE(SUM(a.amount),0) FROM cl_allocations a WHERE a.payment_id=y.id) alloc,
+        (SELECT group_concat(i.invoice_no, ', ') FROM cl_allocations a JOIN cl_invoices i ON i.id=a.invoice_id WHERE a.payment_id=y.id) invs
+      FROM cl_payments y JOIN cl_patients pt ON pt.id=y.patient_id WHERE y.mode=? AND y.voided=0 AND (y.reference=? OR (? <> '' AND length(?) >= 4 AND y.reference LIKE '%' || ? || '%'))`).bind(mode, reference, digits, digits, digits).all();
+    const dup = (cands || []).find(c => c.reference === reference || (digits.length >= 4 && core(c.reference) === digits));
+    if (dup) {
+      const held = r2(dup.amount - dup.alloc);
+      return R(400, `This reference is already recorded: ₹${dup.amount} on ${dup.paid_on} for ${dup.name}${dup.invs ? ` (on ${dup.invs})` : ''}.`
+        + (held > 0 ? ` ₹${held} of it is held as an advance — open the bill and use "Apply advance" instead of entering it again.` : ' If that entry is wrong, ask a manager to void it, then enter it again with the same reference.'), { code: 'dup_ref', payment_id: dup.id });
+    }
   }
   const invId = parseInt(b.invoice_id, 10) || null;
   let apply = 0;
