@@ -131,9 +131,9 @@ function shell(base) {
 <link rel="icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="/fonts/manrope-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ems/app.css?v=14"><link rel="stylesheet" href="/clinic/clinic.css?v=15">
-<link rel="modulepreload" href="/clinic/app.js?v=61"><link rel="modulepreload" href="/ems/core.js?v=15">
+<link rel="modulepreload" href="/clinic/app.js?v=62"><link rel="modulepreload" href="/ems/core.js?v=15">
 </head><body><div id="app"><div class="boot"><img src="/img/hasta-emblem.webp" alt="" width="56" height="56"></div></div>
-<script type="module" src="/clinic/app.js?v=61"></script></body></html>`;
+<script type="module" src="/clinic/app.js?v=62"></script></body></html>`;
 }
 
 // Attendance screen for the clinic desktop: shows the rotating clock-in QR code.
@@ -285,6 +285,7 @@ async function route(request, env, url, p, base) {
   // Payments & cash
   if (p === '/payments' && m === 'GET') return api({ ok: true, payments: await listPayments(env, q('from'), q('to')) });
   if (p === '/payments' && m === 'POST') return done(await recordPayment(env, me, b));
+  if (p === '/finance-cases' && m === 'POST') return done(await recordFinanceCase(env, me, b));
   if ((r = p.match(/^\/payments\/(\d+)\/void$/)) && m === 'POST') { if (!canManage(me)) return api({ ok: false, error: 'Managers or admins only.' }, 403); return done(await voidPayment(env, me, +r[1], b)); }
   if (p === '/apply-advance' && m === 'POST') return done(await applyAdvance(env, me, b));
   if (p === '/cash' && m === 'GET') return api({ ok: true, ...(await cashBook(env)) });
@@ -947,7 +948,8 @@ async function invoiceDetail(env, id) {
     ems.push({ id: cp.id, client_id: cp.client_id, name: cp.name, sessions: cp.sessions_total, used: cp.used, booked: cp.booked, expiry_date: cp.expiry_date,
       treatments: tr.map(t => ({ name: t.name, qty: t.qty, given: given[t.item_id] || 0 })), patient_package: pp });
   }
-  return { invoice: withBalance(inv), lines: (lines || []).map(l => ({ ...l, tax_parts: parse(l.tax_parts, null) })), payments: allocs || [], advance: bal.advance, followups: fu || [], ems };
+  const { results: fin } = await env.DB.prepare('SELECT f.*, (SELECT l.status FROM cl_bank_matches m JOIN cl_bank_lines l ON l.id=m.line_id WHERE m.entity=\'payment\' AND m.entity_id=f.payment_id LIMIT 1) bank_status FROM cl_finance_cases f WHERE f.invoice_id=?').bind(id).all();
+  return { invoice: withBalance(inv), lines: (lines || []).map(l => ({ ...l, tax_parts: parse(l.tax_parts, null) })), payments: allocs || [], advance: bal.advance, followups: fu || [], ems, finance: fin || [] };
 }
 // Used by treatment plans: a draft bill with the given lines. Returns the invoice id, or the
 // error from saveInvoice (e.g. a discount needing authorisation), in which case the draft is removed.
@@ -1182,6 +1184,54 @@ async function roundOff(env, me, id) {
 }
 
 /* ---------------- payments ---------------- */
+// ---- Patient finance (Fibe etc.) ----
+// From the lender's Delivery Order: the loan is a payment against the bill (mode finance, full loan amount), the
+// lender's facilitation charges are the clinic's expense (they are kept out of the loan, so the bank receives
+// loan − charges), and the down payment is collected from the patient (now or later with Take payment).
+async function recordFinanceCase(env, me, b) {
+  const invId = parseInt(b.invoice_id, 10);
+  const inv = await env.DB.prepare('SELECT * FROM cl_invoices WHERE id=?').bind(invId).first();
+  if (!inv) return R(400, 'Choose the bill.');
+  if (inv.status !== 'final') return R(400, 'Finalise the bill first.');
+  const lender = clean(b.lender, 60), legal = clean(b.lender_legal, 100), loanId = clean(b.loan_id, 40).toUpperCase().replace(/\s+/g, '');
+  const n = v => Math.round((parseFloat(v) || 0) * 100) / 100;
+  const gross = n(b.gross), down = n(b.down_payment), loan = n(b.loan), charges = n(b.charges), gst = b.charges_gst === '' || b.charges_gst == null ? null : n(b.charges_gst);
+  if (lender.length < 2) return R(400, 'Enter the finance company (for example, Fibe).');
+  if (loanId.length < 4) return R(400, 'Enter the Loan ID from the Delivery Order.');
+  if (!isDate(b.disbursed_on) || b.disbursed_on > today()) return R(400, 'Enter the disbursement date (today or earlier). Record the case when Fibe confirms the disbursement.');
+  if (!(gross > 0)) return R(400, 'Enter the Gross Order Amount.');
+  if (down < 0 || down >= gross) return R(400, 'The down payment must be less than the Gross Order Amount.');
+  if (!(loan > 0) || Math.abs(gross - down - loan) > 1) return R(400, `Loan amount should be Gross Order Amount − Down payment (₹${r2(gross - down)}). Check the Delivery Order.`);
+  if (charges < 0 || charges >= loan) return R(400, 'Check the facilitation charges.');
+  if (gst !== null && (gst < 0 || gst >= charges)) return R(400, 'The GST must be part of the charges.');
+  if (await env.DB.prepare('SELECT 1 FROM cl_finance_cases WHERE loan_id=?').bind(loanId).first() || await env.DB.prepare("SELECT 1 FROM cl_payments WHERE mode='finance' AND reference=? AND voided=0").bind(loanId).first())
+    return R(400, 'This loan is already recorded.');
+  const bal = await invoiceBalance(env, invId);
+  const downNow = b.down_now && down > 0;
+  if (loan + (downNow ? down : 0) > bal + 1) return R(400, `The bill has only ₹${bal} left to pay. Check the bill or the amounts.`);
+  const notes = clean([b.order_id ? 'Order ' + clean(b.order_id, 40) : '', b.borrower ? 'borrower ' + clean(b.borrower, 80) : '', clean(b.scheme, 20) ? 'scheme ' + clean(b.scheme, 20) : ''].filter(Boolean).join(', '), 200);
+  const pay = await recordPayment(env, me, { patient_id: inv.patient_id, invoice_id: invId, amount: loan, mode: 'finance', reference: loanId, lender, paid_on: b.disbursed_on,
+    notes: `${lender} loan${notes ? ' — ' + notes : ''}. Bank receives ₹${r2(loan - charges)} (charges ₹${charges} kept by ${lender}).` });
+  if (pay[0] !== 200) return pay;
+  let expenseId = null;
+  if (charges > 0) {
+    const ex = await EXP.saveExpense(env, me, null, { spent_on: b.disbursed_on, category: 'Bank charges', description: `${lender} facilitation charges on loan ${loanId} — patient ${inv.patient_id ? (await env.DB.prepare('SELECT name FROM cl_patients WHERE id=?').bind(inv.patient_id).first()).name : ''}`,
+      payee: legal || lender, amount: charges, gst_amount: gst, mode: 'bank', reference: loanId });
+    if (ex[0] !== 200) { await env.DB.prepare("UPDATE cl_payments SET voided=1, void_reason='Finance case not completed' WHERE id=?").bind(pay[2].id).run(); return ex; }
+    expenseId = ex[2].id;
+  }
+  let downId = null;
+  if (downNow) {
+    const dp = await recordPayment(env, me, { patient_id: inv.patient_id, invoice_id: invId, amount: down, mode: b.down_mode, reference: b.down_reference, paid_on: today(), notes: `Down payment for ${lender} loan ${loanId}` });
+    if (dp[0] !== 200) return R(400, `The loan and charges are recorded, but the down payment was not: ${dp[1]} Record it with Take payment.`, { partial: true });
+    downId = dp[2].id;
+  }
+  const r = await env.DB.prepare(`INSERT INTO cl_finance_cases (patient_id, invoice_id, lender, lender_legal, loan_id, order_id, borrower, scheme, disbursed_on, gross, down_payment, loan, charges, charges_gst, payment_id, expense_id, down_payment_id, created_by, created_name)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(inv.patient_id, invId, lender, nz(legal), loanId, nz(clean(b.order_id, 40)), nz(clean(b.borrower, 80)), nz(clean(b.scheme, 20)), b.disbursed_on, gross, down, loan, charges, gst, pay[2].id, expenseId, downId, me.id, me.name).run();
+  await audit(env, me, 'finance.case', 'invoice', invId, `${lender} loan ${loanId}: ₹${loan} against ${inv.invoice_no}; charges ₹${charges}; bank to receive ₹${r2(loan - charges)}${downId ? `; down payment ₹${down} taken` : down ? `; down payment ₹${down} to collect` : ''}`);
+  return OK({ id: r.meta.last_row_id, net: r2(loan - charges) });
+}
+
 async function recordPayment(env, me, b) {
   const patientId = parseInt(b.patient_id, 10);
   if (!(await env.DB.prepare("SELECT 1 FROM cl_patients WHERE id=? AND status='active'").bind(patientId).first())) return R(400, 'Choose the patient.');

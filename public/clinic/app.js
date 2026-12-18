@@ -857,8 +857,14 @@ async function viewInvoice(id) {
   MAIN.innerHTML = `<a href="#/patient/${inv.patient_id}?tab=invoices" class="crumb">${icon('arrow-left', 16)}${esc(inv.patient_name)}</a>
     <div class="head"><div><h1>${draft ? 'Draft bill' : esc(inv.invoice_no)}</h1><p>${esc(inv.patient_name)} · ${esc(inv.patient_no)} · ${esc(fDate(inv.invoice_date))} ${st(inv.status)}</p></div>
       <div class="acts" style="display:flex;gap:8px;flex-wrap:wrap">${draft ? `<button class="btn quiet" data-del>${icon('trash-2', 16)}Delete draft</button><button class="btn ghost" data-save>Save draft</button><button class="btn gold" data-final>${icon('check', 18)}Finalise invoice</button>`
-        : `${inv.legacy ? '<span class="small muted" style="align-self:center">From the previous system</span>' : ''}${inv.legacy && d.lines.some(l => l.kind === 'opening') ? '' : `<a class="btn ghost" href="${BASE}/api/clinic/invoices/${id}/pdf" target="_blank" rel="noopener">${icon('printer', 18)}PDF</a>`}${inv.status === 'final' && canManage() ? '<button class="btn quiet" data-cancel>Cancel invoice</button>' : ''}${inv.status === 'final' && inv.balance > 0 && d.advance > 0 ? `<button class="btn ghost" data-adv>Apply advance (${money(d.advance)})</button>` : ''}${inv.status === 'final' && inv.balance > 0 && inv.balance <= 5 && inv.paid > 0 ? `<button class="btn ghost" data-roundoff>Round off ${money(inv.balance)}</button>` : ''}${inv.status === 'final' && inv.balance > 0 ? `<button class="btn gold" data-pay>${icon('wallet', 18)}Take payment</button>` : ''}`}</div></div>
+        : `${inv.legacy ? '<span class="small muted" style="align-self:center">From the previous system</span>' : ''}${inv.legacy && d.lines.some(l => l.kind === 'opening') ? '' : `<a class="btn ghost" href="${BASE}/api/clinic/invoices/${id}/pdf" target="_blank" rel="noopener">${icon('printer', 18)}PDF</a>`}${inv.status === 'final' && canManage() ? '<button class="btn quiet" data-cancel>Cancel invoice</button>' : ''}${inv.status === 'final' && inv.balance > 0 ? `<button class="btn ghost" data-fin>${icon('wallet', 18)}Fibe / finance</button>` : ''}${inv.status === 'final' && inv.balance > 0 && d.advance > 0 ? `<button class="btn ghost" data-adv>Apply advance (${money(d.advance)})</button>` : ''}${inv.status === 'final' && inv.balance > 0 && inv.balance <= 5 && inv.paid > 0 ? `<button class="btn ghost" data-roundoff>Round off ${money(inv.balance)}</button>` : ''}${inv.status === 'final' && inv.balance > 0 ? `<button class="btn gold" data-pay>${icon('wallet', 18)}Take payment</button>` : ''}`}</div></div>
     ${inv.status === 'cancelled' ? `<div class="alertline" style="margin-bottom:14px">Cancelled: ${esc(inv.cancel_reason || '')}</div>` : ''}
+    ${(d.finance || []).map(fc => `<section class="panel" style="margin-bottom:14px"><div class="panel-h"><div class="t">${icon('wallet', 20)}<h3>${esc(fc.lender)} loan ${esc(fc.loan_id)}</h3></div>${fc.bank_status === 'matched' ? st('completed', 'In the bank') : st('draft', 'Waiting for the bank')}</div>
+      <table class="t"><tbody><tr><td>Gross order amount</td><td class="n money">${money(fc.gross)}</td><td>Disbursed ${esc(fDate(fc.disbursed_on))}${fc.order_id ? ' · order ' + esc(fc.order_id) : ''}${fc.borrower ? ' · borrower ' + esc(fc.borrower) : ''}</td></tr>
+      <tr><td>Down payment (from the patient)</td><td class="n money">${money(fc.down_payment)}</td><td>${fc.down_payment_id ? 'Taken' : fc.down_payment ? '<b>To collect</b> — use Take payment' : '—'}</td></tr>
+      <tr><td>Loan paid by ${esc(fc.lender)}</td><td class="n money">${money(fc.loan)}</td><td>Recorded as a payment on this bill</td></tr>
+      <tr><td>${esc(fc.lender)} charges (clinic's cost)</td><td class="n money">${money(fc.charges)}</td><td>Recorded in Expenses</td></tr>
+      <tr><td><b>Reaches the bank</b></td><td class="n money"><b>${money(fc.loan - fc.charges)}</b></td><td>Match it in Bank</td></tr></tbody></table></section>`).join('')}
     <section class="panel flush"><table class="t inv-lines"><thead><tr><th>Item</th><th>Clinician</th><th class="n">Qty</th><th class="n">Rate</th><th class="n">Discount (₹)</th><th class="n">GST</th><th class="n">Amount</th>${draft ? '<th></th>' : ''}</tr></thead><tbody data-lines></tbody></table>
       ${draft ? `<div style="padding:14px 16px;border-top:1px solid var(--line-soft);display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:10px"><div data-add></div>${sel('addpkg', [['', '+ Add a package'], ...B.packages.filter(x => x.active).map(x => [x.id, `${x.name} — ${money(x.price)}`])])}</div>` : ''}
       <div style="padding:16px 20px;border-top:1px solid var(--line-soft);display:grid;grid-template-columns:minmax(0,1fr) auto;gap:20px;align-items:end">
@@ -934,10 +940,47 @@ async function viewInvoice(id) {
     const p = { id: inv.patient_id, name: inv.patient_name };
     MAIN.querySelector('[data-pay]') && (MAIN.querySelector('[data-pay]').onclick = () => payModal(p, inv, () => route()));
     MAIN.querySelector('[data-roundoff]') && (MAIN.querySelector('[data-roundoff]').onclick = e => { if (!confirm(`Settle this invoice by writing off ${money(inv.balance)} as round-off? The bill total drops by that amount; GST is unchanged.`)) return; busy(e.currentTarget, () => api(`/clinic/invoices/${id}/round-off`, { method: 'POST', body: {} })).then(() => { toast('Settled — round-off added'); route(); }).catch(() => {}); });
+    MAIN.querySelector('[data-fin]') && (MAIN.querySelector('[data-fin]').onclick = () => financeModal(inv, () => route()));
     MAIN.querySelector('[data-adv]') && (MAIN.querySelector('[data-adv]').onclick = e => busy(e.currentTarget, () => api('/clinic/apply-advance', { method: 'POST', body: { invoice_id: id } })).then(r => { toast(`${money(r.applied)} applied`); route(); }).catch(() => {}));
     MAIN.querySelector('[data-cancel]') && (MAIN.querySelector('[data-cancel]').onclick = e => { const reason = prompt('Reason for cancelling this invoice? Any payment stays with the patient as advance.'); if (!reason) return; busy(e.currentTarget, () => api(`/clinic/invoices/${id}/cancel`, { method: 'POST', body: { reason } })).then(() => { toast('Invoice cancelled'); route(); }).catch(() => {}); });
   }
 }
+// Fibe (patient finance): enter the figures from the lender's Delivery Order email once; the app records the loan
+// as a payment on the bill, the lender's charges as an expense, and the down payment if it is taken now.
+function financeModal(inv, after) {
+  const num = (name, v = '', extra = '') => inp(name, v, `type="number" min="0" step="0.01" inputmode="decimal" ${extra}`);
+  modal({ title: `Fibe / finance · ${inv.invoice_no}`, wide: true,
+    body: `<form data-f class="stack" style="gap:12px">
+      <p class="small muted" style="margin:0">Fill this in from the lender's <b>Delivery Order</b> email when the loan is disbursed. Bill balance now: <b>${money(inv.balance)}</b>.</p>
+      <div class="grid3">${field('Finance company', inp('lender', 'Fibe', 'maxlength="60"'))}${field('Lender (legal name)', inp('lender_legal', 'Earlysalary Services Pvt Ltd', 'maxlength="100"'), 'as in the email')}${field('Disbursement date', inp('disbursed_on', today(), `type="date" max="${today()}"`))}</div>
+      <div class="grid3">${field('Loan ID', inp('loan_id', '', 'maxlength="40" placeholder="e.g. LAI8015205894" autocapitalize="characters"'))}${field('Order ID', inp('order_id', '', 'maxlength="40"'), 'optional')}${field('Applicant (borrower)', inp('borrower', '', 'maxlength="80"'), 'if not the patient')}</div>
+      <div class="grid3">${field('Gross Order Amount (₹)', num('gross'))}${field('Down payment (₹)', num('down_payment', '0'), 'the clinic collects this')}${field('Loan Amount (₹)', num('loan'), 'Gross − Down payment')}</div>
+      <div class="grid3">${field('Facilitation charges (₹)', num('charges'), 'incl. GST — the clinic\'s cost')}${field('GST in the charges (₹)', num('charges_gst'), '18% ⇒ charges × 18 ÷ 118')}${field('Scheme', inp('scheme', '', 'maxlength="20" placeholder="e.g. 15/1"'), 'optional')}</div>
+      <div data-sum class="notice" style="margin:0"></div>
+      <label class="check"><input type="checkbox" name="down_now"> The patient is paying the down payment now</label>
+      <div data-down hidden><div class="chips">${Object.entries(B.modes).filter(([k]) => k !== 'finance').map(([k, l], i) => `<label class="chip"><input type="radio" name="down_mode" value="${k}"${i === 0 ? ' checked' : ''}>${esc(l)}</label>`).join('')}</div>
+        <div data-dref style="margin-top:8px">${field('Reference (UTR / POS slip)', inp('down_reference', '', 'maxlength="80"'))}</div></div></form>`,
+    actions: `<button class="btn ghost" data-close>Cancel</button><button class="btn gold" data-save>${icon('check', 18)}Record finance</button>`,
+    onMount(el, close) {
+      const f = el.querySelector('[data-f]'); let loanTouched = false, gstTouched = false;
+      const v = n => parseFloat(f[n].value) || 0;
+      const draw = () => {
+        if (!loanTouched && f.gross.value) f.loan.value = Math.max(0, v('gross') - v('down_payment')) || '';
+        if (!gstTouched && f.charges.value) f.charges_gst.value = (Math.round(v('charges') * 18 / 118 * 100) / 100) || '';
+        const loan = v('loan'), net = loan - v('charges'), rest = inv.balance - loan - v('down_payment');
+        el.querySelector('[data-sum]').innerHTML = loan ? `${icon('info', 18)}<div>Recorded on this bill: <b>${money(loan)}</b> from ${esc(f.lender.value || 'the lender')}${v('down_payment') ? ` and <b>${money(v('down_payment'))}</b> down payment` : ''}. Reaches the bank: <b>${money(net)}</b> (charges ${money(v('charges'))} go to Expenses).
+          ${rest > 0.5 ? `<br>The patient pays the remaining <b>${money(rest)}</b> directly (items outside the loan) — use Take payment.` : rest < -0.5 ? `<br><b style="color:var(--alert)">That is ${money(-rest)} more than the bill balance — check the bill.</b>` : ''}</div>` : `${icon('info', 18)}<div>Enter the amounts from the email.</div>`;
+        el.querySelector('[data-down]').hidden = !f.down_now.checked;
+        el.querySelector('[data-dref]').hidden = (f.querySelector('[name=down_mode]:checked') || {}).value === 'cash';
+      };
+      f.loan.addEventListener('input', () => { loanTouched = true; draw(); }); f.charges_gst.addEventListener('input', () => { gstTouched = true; draw(); });
+      f.addEventListener('input', draw); f.addEventListener('change', draw); draw();
+      const s = el.querySelector('[data-save]');
+      s.onclick = () => busy(s, () => api('/clinic/finance-cases', { method: 'POST', body: { ...formData(f), down_now: f.down_now.checked, invoice_id: inv.id } }))
+        .then(r => { close(); toast(`Recorded. Expect ${money(r.net)} in the bank.`); after(); }).catch(() => {});
+    } });
+}
+
 function payModal(p, inv, after) {
   const due = inv ? inv.balance : 0;
   const refLabel = { cash: '', upi: 'UPI reference (UTR)', card: 'POS slip / approval number', bank: 'Bank transfer reference', finance: 'Loan / disbursement reference' };
