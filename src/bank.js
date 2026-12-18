@@ -300,16 +300,16 @@ async function createFor(env, me, line, b) {
     entity = 'expense';
   } else if (b.type === 'supplier_payment') {
     if (line.debit <= 0) return [400, 'Only money paid out can be a supplier payment.'];
-    res = await addSupplierPayment(env, me, { supplier_id: b.supplier_id, link: b.link, amount: amt, paid_on: line.txn_date, mode: b.mode || 'bank', reference: ref, notes: b.notes || 'Entered from the bank statement' });
+    res = await addSupplierPayment(env, me, { supplier_id: b.supplier_id, link: b.link, allocs: b.allocs, amount: amt, paid_on: line.txn_date, mode: b.mode || 'bank', reference: ref, notes: b.notes || 'Entered from the bank statement' });
     entity = 'supplier_payment';
   } else if (b.type === 'director_loan') {
     res = await saveLoan(env, me, { person_id: b.person_id, kind: line.credit > 0 ? 'in' : 'out', amount: amt, txn_date: line.txn_date, mode: b.mode || 'bank', reference: ref, note: b.note || 'Entered from the bank statement' });
     entity = 'director_loan';
   } else return [400, 'Choose what this is.'];
   if (res[0] !== 200) return res;
-  const id = res[2].id;
+  const id = res[2].id, parts = res[2].parts || [{ id, amount: amt }];
   await env.DB.batch([
-    env.DB.prepare('INSERT INTO cl_bank_matches (line_id, entity, entity_id, amount, how, created_by) VALUES (?,?,?,?,?,?)').bind(line.id, entity, id, amt, 'created', me.name),
+    ...parts.map(x => env.DB.prepare('INSERT INTO cl_bank_matches (line_id, entity, entity_id, amount, how, created_by) VALUES (?,?,?,?,?,?)').bind(line.id, entity, x.id, x.amount, 'created', me.name)),
     env.DB.prepare("UPDATE cl_bank_lines SET status='matched', flags=NULL, accepted=0, matched_by=?, matched_at=? WHERE id=?").bind(me.name, new Date().toISOString(), line.id),
   ]);
   await audit(env, me, 'bank.create', 'bank_line', line.id, `${line.txn_date} ₹${amt} → new ${ENT[entity]} #${id}`);

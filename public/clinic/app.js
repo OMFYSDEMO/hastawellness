@@ -6,7 +6,7 @@ import {
 import { leadFollowModal, fuSummary } from '../ems/leadfu.js?v=1';
 import { viewShop } from './shop.js?v=7';
 import { viewCompany } from './company.js?v=2';
-import { viewBank } from './bank.js?v=2';
+import { viewBank } from './bank.js?v=3';
 import { viewRecruit, viewInduction, myInductionCard } from './recruit.js?v=1';
 
 const app = document.getElementById('app');
@@ -2294,6 +2294,28 @@ function supplierForm(s) {
     actions: '<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Save</button>',
     onMount(el, close) { const b = el.querySelector('[data-save]'); b.onclick = () => { const f = el.querySelector('[data-f]'); busy(b, () => api(s.id ? '/clinic/suppliers/' + s.id : '/clinic/suppliers', { method: s.id ? 'PUT' : 'POST', body: { ...formData(f), active: f.active ? f.active.checked : true } }), true).then(() => { close(); toast('Saved'); SUP = null; route(); }).catch(e => toast(e.message, true)); }; } });
 }
+// Spread one supplier payment over several bills (oldest first), or an advance on an approved order.
+function allocBox(box, d, getAmt) {
+  const rr = n => Math.round(n * 100) / 100;
+  const bills = d.grns.map(g => ({ ...g, due: rr(g.total - (g.paid || 0)) })).filter(g => g.due > 0.5).sort((a, b) => (a.received_date + String(a.id).padStart(6, '0')) < (b.received_date + String(b.id).padStart(6, '0')) ? -1 : 1)
+    .map(g => ({ link: 'g:' + g.id, label: `${g.supplier_invoice_no ? 'Inv ' + g.supplier_invoice_no : g.grn_no} · ${fDate(g.received_date)}`, sub: `${g.grn_no} · bill ${money(g.total)}`, due: g.due }));
+  const pos = (d.pos || []).filter(o => ['approved', 'part_received'].includes(o.status)).map(o => ({ ...o, due: rr(o.total - (o.paid || 0)) })).filter(o => o.due > 0.5)
+    .map(o => ({ link: 'p:' + o.id, label: `Advance on ${o.po_no}`, sub: `order ${money(o.total)}`, due: o.due, adv: true }));
+  const rows = [...bills, ...pos];
+  box.innerHTML = rows.length ? `<div style="display:flex;justify-content:space-between;align-items:center;margin:4px 0 6px"><b class="small">Pay against</b><button type="button" class="btn sm quiet" data-fill>Fill oldest bills first</button></div>
+    <table class="t"><thead><tr><th>Bill</th><th class="n">Still due</th><th class="n">Pay now</th></tr></thead><tbody>${rows.map((r, i) => `<tr><td class="small"><b>${esc(r.label)}</b><div class="muted">${esc(r.sub)}</div></td><td class="n money">${money(r.due)}</td><td class="n"><input class="in" data-al="${i}" type="number" min="0" step="0.01" style="width:110px;height:32px;text-align:right"></td></tr>`).join('')}</tbody></table>
+    <div class="small" data-sum style="margin-top:6px"></div>`
+    : '<p class="small" style="color:#a3261b;margin:6px 0">No unpaid bills or approved orders for this supplier. Enter the bill in Stock → Goods received first.</p>';
+  const ins = [...box.querySelectorAll('[data-al]')];
+  const upd = () => { const t = ins.reduce((a, x) => a + (Number(x.value) || 0), 0), a = Number(getAmt()) || 0, sm = box.querySelector('[data-sum]');
+    if (sm) sm.innerHTML = `Allocated <b>${money(t)}</b> of ${money(a)}${a && Math.abs(t - a) > 0.009 ? ' — <b style="color:#a3261b">must add up to the payment</b>' : a ? ' ✓' : ''}`; };
+  const fill = () => { let left = Number(getAmt()) || 0; ins.forEach(x => { const r = rows[+x.dataset.al]; const v = r.adv ? 0 : Math.min(r.due, left); x.value = v > 0 ? rr(v) : ''; left = rr(left - Math.max(0, v)); }); upd(); };
+  ins.forEach(x => x.oninput = upd);
+  const fb = box.querySelector('[data-fill]'); if (fb) fb.onclick = fill;
+  fill();
+  return { fill, get: () => ins.map(x => ({ link: rows[+x.dataset.al].link, amount: Number(x.value) || 0 })).filter(a => a.amount > 0) };
+}
+window.allocBox = allocBox;
 function payLinkOpts(d) {
   const bills = d.grns.map(g => [`g:${g.id}`, `Bill ${g.grn_no}${g.supplier_invoice_no ? ' · inv ' + g.supplier_invoice_no : ''} · ${fDate(g.received_date)} · ${money(g.total)}`]);
   const pos = (d.pos || []).filter(o => ['approved', 'part_received', 'received'].includes(o.status)).map(o => [`p:${o.id}`, `Advance on ${o.po_no} · ${money(o.total)}`]);
@@ -2315,13 +2337,17 @@ async function supplierModal(id) {
       el.querySelector('[data-pay]').onclick = () => {
         const form = el.querySelector('[data-form]');
         form.innerHTML = `<section class="panel" style="margin-bottom:12px"><form data-f class="stack" style="gap:10px"><div class="grid3">${field('Amount (₹)', inp('amount', s.balance > 0 ? s.balance : '', 'type="number" min="0" step="0.01"'))}${field('Paid on', inp('paid_on', today(), 'type="date"'))}${field('Mode', sel('mode', Object.entries(PAYM), 'bank'))}</div>
-          <div class="grid2">${field('Reference (UTR / cheque no.)', inp('reference', '', 'maxlength="80"'))}${field('Against', sel('link', payLinkOpts(d), ''), 'a bill, or an approved order for an advance')}</div>${field('Notes', inp('notes', '', 'maxlength="200"'))}</form><button class="btn sm" data-go style="margin-top:10px">Save payment</button></section>`;
-        form.querySelector('[data-go]').onclick = e => busy(e.target, () => api('/clinic/supplier-payments', { method: 'POST', body: { supplier_id: id, ...formData(form.querySelector('[data-f]')) } }), true).then(() => { close(); toast('Payment recorded'); SUP = null; route(); }).catch(er => toast(er.message, true));
+          <div class="grid2">${field('Reference (UTR / cheque no.)', inp('reference', '', 'maxlength="80"'))}${field('Notes', inp('notes', '', 'maxlength="200"'))}</div></form><div data-alloc></div><button class="btn sm" data-go style="margin-top:10px">Save payment</button></section>`;
+        const amtIn = form.querySelector('[name=amount]'), AL = allocBox(form.querySelector('[data-alloc]'), d, () => amtIn.value);
+        amtIn.addEventListener('input', () => AL.fill());
+        form.querySelector('[data-go]').onclick = e => busy(e.target, () => api('/clinic/supplier-payments', { method: 'POST', body: { supplier_id: id, ...formData(form.querySelector('[data-f]')), allocs: AL.get() } }), true).then(() => { close(); toast('Payment recorded'); SUP = null; route(); }).catch(er => toast(er.message, true));
       };
       el.querySelectorAll('[data-link]').forEach(b => b.onclick = () => {
         const form = el.querySelector('[data-form]'), pid = b.dataset.link;
-        form.innerHTML = `<section class="panel" style="margin-bottom:12px"><form data-l class="stack" style="gap:10px">${field('Link this payment to', sel('link', payLinkOpts(d), ''))}</form><p class="small muted" style="margin:6px 0 0">If the bill is not in the list, enter it first in Stock → Goods received.</p><button class="btn sm" data-lgo style="margin-top:10px">Save link</button></section>`;
-        form.querySelector('[data-lgo]').onclick = e => busy(e.target, () => api(`/clinic/supplier-payments/${pid}/link`, { method: 'POST', body: formData(form.querySelector('[data-l]')) }), true).then(() => { close(); toast('Payment linked'); SUP = null; route(); }).catch(er => toast(er.message, true));
+        const pay = d.payments.find(x => String(x.id) === String(pid)) || {};
+        form.innerHTML = `<section class="panel" style="margin-bottom:12px"><b>Link ${money(pay.amount)} paid ${esc(fDate(pay.paid_on))}${pay.reference ? ' · ' + esc(pay.reference) : ''}</b><p class="small muted" style="margin:4px 0 0">If it paid more than one bill, put the right amount against each. A bill not in the list must be entered first in Stock → Goods received.</p><div data-alloc></div><button class="btn sm" data-lgo style="margin-top:10px">Save link</button></section>`;
+        const AL = allocBox(form.querySelector('[data-alloc]'), d, () => pay.amount);
+        form.querySelector('[data-lgo]').onclick = e => busy(e.target, () => api(`/clinic/supplier-payments/${pid}/link`, { method: 'POST', body: { allocs: AL.get() } }), true).then(() => { close(); toast('Payment linked'); SUP = null; route(); }).catch(er => toast(er.message, true));
       });
       el.querySelectorAll('[data-void]').forEach(b => b.onclick = () => { const reason = prompt('Reason for voiding this payment:'); if (!reason) return; api(`/clinic/supplier-payments/${b.dataset.void}/void`, { method: 'POST', body: { reason } }).then(() => { close(); toast('Voided'); SUP = null; route(); }).catch(e => toast(e.message, true)); });
     } });

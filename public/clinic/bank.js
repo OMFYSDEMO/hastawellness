@@ -149,12 +149,12 @@ function createModal(D, l, reload) {
       sv.disabled = false;
       const f = box.querySelector('[data-f]');
       const show = () => { const t = formData(f).type; box.querySelectorAll('[data-x]').forEach(x => x.hidden = x.dataset.x !== t); };
-      const plink = box.querySelector('[data-plink]'); let lastSup = null;
-      const loadLinks = async () => { const sid = f.supplier_id && f.supplier_id.value; if (!plink || sid === lastSup) return; lastSup = sid; if (!sid) { plink.innerHTML = ''; return; }
+      const plink = box.querySelector('[data-plink]'); let lastSup = null, AL = null;
+      const loadLinks = async () => { const sid = f.supplier_id && f.supplier_id.value; if (!plink || sid === lastSup) return; lastSup = sid; AL = null; if (!sid) { plink.innerHTML = ''; return; }
         const d = await api('/clinic/suppliers/' + sid).catch(() => null); if (!d || f.supplier_id.value !== sid) return;
-        plink.innerHTML = field('Against', sel('link', window.payLinkOpts ? window.payLinkOpts(d) : [['', '—']], ''), 'bill, or approved order for an advance'); };
+        AL = window.allocBox(plink, d, () => amt(l)); };
       f.onchange = () => { show(); loadLinks(); }; show(); loadLinks();
-      sv.onclick = () => busy(sv, () => api(`/clinic/bank/lines/${l.id}/create`, { method: 'POST', body: formData(f) }), true).then(() => { toast('Entry added and matched'); close(); reload(); }).catch(e => toast(e.message, true));
+      sv.onclick = () => busy(sv, () => api(`/clinic/bank/lines/${l.id}/create`, { method: 'POST', body: { ...formData(f), allocs: AL && formData(f).type === 'supplier_payment' ? AL.get() : undefined } }), true).then(() => { toast('Entry added and matched'); close(); reload(); }).catch(e => toast(e.message, true));
     } });
 }
 

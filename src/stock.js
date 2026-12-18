@@ -88,9 +88,9 @@ async function supplierDetail(env, id) {
   const s = (await suppliers(env)).find(x => x.id === id);
   if (!s) return null;
   const [grns, pays, pos] = await Promise.all([
-    env.DB.prepare('SELECT id, grn_no, received_date, supplier_invoice_no, total, legacy, po_id, notes FROM cl_grns WHERE supplier_id=? ORDER BY received_date DESC, id DESC LIMIT 100').bind(id).all(),
+    env.DB.prepare('SELECT g.id, g.grn_no, g.received_date, g.supplier_invoice_no, g.total, g.legacy, g.po_id, g.notes, (SELECT COALESCE(SUM(amount),0) FROM cl_supplier_payments p WHERE p.grn_id=g.id AND p.voided=0) paid FROM cl_grns g WHERE g.supplier_id=? ORDER BY g.received_date DESC, g.id DESC LIMIT 100').bind(id).all(),
     env.DB.prepare('SELECT p.*, st.name staff_name FROM cl_supplier_payments p LEFT JOIN ems_staff st ON st.id=p.staff_id WHERE p.supplier_id=? ORDER BY p.paid_on DESC, p.id DESC LIMIT 100').bind(id).all(),
-    env.DB.prepare('SELECT id, po_no, order_date, status, total FROM cl_pos WHERE supplier_id=? ORDER BY id DESC LIMIT 50').bind(id).all(),
+    env.DB.prepare('SELECT o.id, o.po_no, o.order_date, o.status, o.total, (SELECT COALESCE(SUM(amount),0) FROM cl_supplier_payments p WHERE p.po_id=o.id AND p.voided=0) paid FROM cl_pos o WHERE o.supplier_id=? ORDER BY o.id DESC LIMIT 50').bind(id).all(),
   ]);
   return { supplier: s, grns: grns.results || [], payments: pays.results || [], pos: pos.results || [] };
 }
@@ -113,46 +113,86 @@ export async function addSupplierPayment(env, me, b) {
   const ref = clean(b.reference, 80);
   if (mode !== 'cash' && ref.length < 3) return R(400, 'Enter the payment reference (UTR / cheque no.).');
   const paidOn = isDate(b.paid_on) && b.paid_on <= today() ? b.paid_on : today();
-  const link = await checkPayLink(env, sid, b, amount, null);
-  if (link[0] !== 200) return link;
-  const { grnId, poId } = link[2];
-  const res = await env.DB.prepare('INSERT INTO cl_supplier_payments (supplier_id, grn_id, po_id, amount, paid_on, mode, reference, notes, staff_id) VALUES (?,?,?,?,?,?,?,?,?)')
-    .bind(sid, grnId, poId, amount, paidOn, mode, nz(ref), nz(clean(b.notes, 200)), me.id).run();
-  await audit(env, me, 'supplier.pay', 'supplier', sid, `₹${amount} ${mode} ${ref}`);
-  return OK({ id: res.meta.last_row_id });
+  const chk = await checkAllocs(env, sid, b, amount, []);
+  if (chk[0] !== 200) return chk;
+  const parts = chk[2], split = parts.length > 1, base = clean(b.notes, 200);
+  const ids = [];
+  for (const a of parts) {
+    const note = split ? [base, `Part of ₹${amount.toLocaleString('en-IN')} paid ${paidOn} (ref ${ref || '—'}), split over ${parts.length} bills`].filter(Boolean).join(' · ') : base;
+    const res = await env.DB.prepare('INSERT INTO cl_supplier_payments (supplier_id, grn_id, po_id, amount, paid_on, mode, reference, notes, staff_id) VALUES (?,?,?,?,?,?,?,?,?)')
+      .bind(sid, a.grnId, a.poId, a.amount, paidOn, mode, nz(ref), nz(note), me.id).run();
+    ids.push({ id: res.meta.last_row_id, amount: a.amount });
+  }
+  await audit(env, me, 'supplier.pay', 'supplier', sid, `₹${amount} ${mode} ${ref}${split ? ' · split: ' + parts.map(a => `${a.label} ₹${a.amount}`).join(', ') : ' · ' + parts[0].label}`);
+  return OK({ id: ids[0].id, parts: ids });
 }
 // A supplier payment must be against a bill (goods received) or, as an advance, against an approved purchase order.
-// b.link may be 'g:<grn id>' or 'p:<po id>'; b.grn_id / b.po_id also accepted. exceptId = payment being re-linked.
-async function checkPayLink(env, sid, b, amount, exceptId) {
-  const lk = String(b.link || ''), grnId = parseInt(lk.startsWith('g:') ? lk.slice(2) : b.grn_id, 10) || null, poId = grnId ? null : parseInt(lk.startsWith('p:') ? lk.slice(2) : b.po_id, 10) || null;
-  const ex = exceptId || 0;
-  if (grnId) {
-    const g = await env.DB.prepare('SELECT id, grn_no FROM cl_grns WHERE id=? AND supplier_id=?').bind(grnId, sid).first();
-    if (!g) return R(400, 'That bill is not for this supplier.');
+// One payment may be spread over several bills: b.allocs = [{ link: 'g:<grn id>' | 'p:<po id>', amount }].
+// A single b.link / b.grn_id / b.po_id is the whole amount. exceptIds = payments being re-linked (left out of "already paid").
+async function checkAllocs(env, sid, b, amount, exceptIds) {
+  let allocs = Array.isArray(b.allocs) ? b.allocs.map(x => ({ link: String(x.link || ''), amount: r2(x.amount) })).filter(x => x.link && x.amount > 0) : [];
+  if (!allocs.length) {
+    const one = String(b.link || '') || (parseInt(b.grn_id, 10) ? 'g:' + parseInt(b.grn_id, 10) : parseInt(b.po_id, 10) ? 'p:' + parseInt(b.po_id, 10) : '');
+    if (one) allocs = [{ link: one, amount }];
+  }
+  if (!allocs.length) return R(400, "Link the payment to the supplier's bill (goods received). If the bill is not entered yet, enter it in Stock → Goods received first. An advance must be linked to the approved purchase order.");
+  if (allocs.length > 20) return R(400, 'Too many bills on one payment.');
+  if (new Set(allocs.map(x => x.link)).size !== allocs.length) return R(400, 'The same bill is listed twice.');
+  const sum = r2(allocs.reduce((t, x) => t + x.amount, 0));
+  if (Math.abs(sum - amount) > 0.01) return R(400, `The amounts against the bills add up to ₹${sum.toLocaleString('en-IN')}, but the payment is ₹${amount.toLocaleString('en-IN')}. They must match.`);
+  const ex = JSON.stringify(exceptIds.length ? exceptIds : [0]);
+  const out = [];
+  let toBills = 0;
+  for (const a of allocs) {
+    const [kind, idS] = a.link.split(':'), id = parseInt(idS, 10) || 0;
+    if (kind === 'g') {
+      const g = await env.DB.prepare(`SELECT g.id, g.grn_no, g.supplier_invoice_no inv, g.total, (SELECT COALESCE(SUM(amount),0) FROM cl_supplier_payments p WHERE p.grn_id=g.id AND p.voided=0 AND p.id NOT IN (SELECT value FROM json_each(?))) paid
+        FROM cl_grns g WHERE g.id=? AND g.supplier_id=?`).bind(ex, id, sid).first();
+      if (!g) return R(400, 'One of the bills is not for this supplier.');
+      const due = r2(g.total - g.paid), label = g.inv ? `inv ${g.inv}` : g.grn_no;
+      if (a.amount > due + 1) return R(400, `₹${a.amount.toLocaleString('en-IN')} against ${label} is more than the ₹${Math.max(0, due).toLocaleString('en-IN')} still due on it.`);
+      toBills += a.amount; out.push({ grnId: g.id, poId: null, amount: a.amount, label });
+    } else if (kind === 'p') {
+      const po = await env.DB.prepare('SELECT id, po_no, status, total FROM cl_pos WHERE id=? AND supplier_id=?').bind(id, sid).first();
+      if (!po) return R(400, 'That order is not for this supplier.');
+      if (!['approved', 'part_received', 'received'].includes(po.status)) return R(400, `${po.po_no} is ${po.status.replace('_', ' ')} — an advance can only be paid against an approved order.`);
+      const pd = await env.DB.prepare('SELECT COALESCE(SUM(amount),0) s FROM cl_supplier_payments WHERE po_id=? AND voided=0 AND id NOT IN (SELECT value FROM json_each(?))').bind(id, ex).first();
+      const left = r2(po.total - pd.s);
+      if (a.amount > left + 1) return R(400, `The advance is more than the ₹${Math.max(0, left).toLocaleString('en-IN')} left on ${po.po_no}.`);
+      out.push({ grnId: null, poId: po.id, amount: a.amount, label: 'advance ' + po.po_no });
+    } else return R(400, 'Choose the bill.');
+  }
+  if (toBills > 0) {
     const t = await env.DB.prepare(`SELECT (SELECT COALESCE(SUM(total),0) FROM cl_grns WHERE supplier_id=?1) billed,
-        (SELECT COALESCE(SUM(amount),0) FROM cl_supplier_payments WHERE supplier_id=?1 AND voided=0 AND id<>?2) paid`).bind(sid, ex).first();
+        (SELECT COALESCE(SUM(amount),0) FROM cl_supplier_payments WHERE supplier_id=?1 AND voided=0 AND id NOT IN (SELECT value FROM json_each(?2))) paid`).bind(sid, ex).first();
     const owed = r2(t.billed - t.paid);
-    if (amount > owed + 1) return R(400, `This is more than the ${'₹' + Math.max(0, owed).toLocaleString('en-IN')} owed on this supplier's bills. Enter the missing bill (goods received) first — or, if it is an advance, link it to the approved purchase order.`);
-    return [200, null, { grnId, poId: null }];
+    if (toBills > owed + 1) {
+      const u = await env.DB.prepare('SELECT COUNT(*) n, COALESCE(SUM(amount),0) s FROM cl_supplier_payments WHERE supplier_id=? AND voided=0 AND grn_id IS NULL AND po_id IS NULL AND id NOT IN (SELECT value FROM json_each(?))').bind(sid, ex).first();
+      return R(400, u.n ? `This supplier already has ₹${r2(u.s).toLocaleString('en-IN')} of earlier payments not linked to any bill. Link those first (Suppliers → ${u.n > 1 ? 'the payments' : 'the payment'} marked "Not linked to a bill" → Link), then record this one.`
+        : `This is more than the ₹${Math.max(0, owed).toLocaleString('en-IN')} owed on this supplier's bills. Enter the missing bill (goods received) first — or, if it is an advance, link it to the approved purchase order.`);
+    }
   }
-  if (poId) {
-    const po = await env.DB.prepare('SELECT id, po_no, status, total FROM cl_pos WHERE id=? AND supplier_id=?').bind(poId, sid).first();
-    if (!po) return R(400, 'That order is not for this supplier.');
-    if (!['approved', 'part_received', 'received'].includes(po.status)) return R(400, `${po.po_no} is ${po.status.replace('_', ' ')} — an advance can only be paid against an approved order.`);
-    const pd = await env.DB.prepare('SELECT COALESCE(SUM(amount),0) s FROM cl_supplier_payments WHERE po_id=? AND voided=0 AND id<>?').bind(poId, ex).first();
-    const left = r2(po.total - pd.s);
-    if (amount > left + 1) return R(400, `The advance is more than the ₹${Math.max(0, left).toLocaleString('en-IN')} left on ${po.po_no}.`);
-    return [200, null, { grnId: null, poId }];
-  }
-  return R(400, "Link the payment to the supplier's bill (goods received). If the bill is not entered yet, enter it in Stock → Goods received first. An advance must be linked to the approved purchase order.");
+  return [200, null, out];
 }
+// Link (or re-split) an existing payment over one or more bills. Its bank-statement match is split to follow.
 async function linkSupplierPayment(env, me, id, b) {
   const p = await env.DB.prepare('SELECT * FROM cl_supplier_payments WHERE id=? AND voided=0').bind(id).first();
   if (!p) return R(404, 'Not found.');
-  const link = await checkPayLink(env, p.supplier_id, b, p.amount, id);
-  if (link[0] !== 200) return link;
-  await env.DB.prepare('UPDATE cl_supplier_payments SET grn_id=?, po_id=? WHERE id=?').bind(link[2].grnId, link[2].poId, id).run();
-  await audit(env, me, 'supplier.pay_link', 'supplier', p.supplier_id, `Payment #${id} ₹${p.amount} linked to ${link[2].grnId ? 'GRN #' + link[2].grnId : 'PO #' + link[2].poId}`);
+  const chk = await checkAllocs(env, p.supplier_id, b, p.amount, [id]);
+  if (chk[0] !== 200) return chk;
+  const parts = chk[2], [first, ...rest] = parts;
+  const keep = String(p.notes || '').split(' · ').filter(x => !x.startsWith('Part of ')).join(' · ');
+  const note = parts.length > 1 ? `${keep ? keep + ' · ' : ''}Part of ₹${p.amount.toLocaleString('en-IN')} paid ${p.paid_on} (ref ${p.reference || '—'}), split over ${parts.length} bills` : (keep || null);
+  const match = await env.DB.prepare("SELECT * FROM cl_bank_matches WHERE entity='supplier_payment' AND entity_id=?").bind(id).first();
+  const stmts = [env.DB.prepare('UPDATE cl_supplier_payments SET grn_id=?, po_id=?, amount=?, notes=? WHERE id=?').bind(first.grnId, first.poId, first.amount, nz(note), id)];
+  if (match) stmts.push(env.DB.prepare('UPDATE cl_bank_matches SET amount=? WHERE id=?').bind(first.amount, match.id));
+  await env.DB.batch(stmts);
+  for (const a of rest) {
+    const nid = (await env.DB.prepare('INSERT INTO cl_supplier_payments (supplier_id, grn_id, po_id, amount, paid_on, mode, reference, notes, staff_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .bind(p.supplier_id, a.grnId, a.poId, a.amount, p.paid_on, p.mode, p.reference, nz(note), p.staff_id, p.created_at).run()).meta.last_row_id;
+    if (match) await env.DB.prepare('INSERT INTO cl_bank_matches (line_id, entity, entity_id, amount, how, created_by) VALUES (?,?,?,?,?,?)').bind(match.line_id, 'supplier_payment', nid, a.amount, match.how, me.name).run();
+  }
+  await audit(env, me, 'supplier.pay_link', 'supplier', p.supplier_id, `Payment #${id} ₹${p.amount} linked to ${parts.map(a => `${a.label} ₹${a.amount}`).join(', ')}`);
   return OK();
 }
 async function voidSupplierPayment(env, me, id, b) {
