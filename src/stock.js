@@ -6,6 +6,7 @@
 import { PDFDocument, StandardFonts, rgb } from './vendor/pdf-lib.esm.min.js';
 import { json, clean, nz } from './util.js';
 import { settings, itemFields } from './clinic.js';
+import { isSuper } from './hr.js';
 
 const IST = 330 * 60000;
 const today = () => new Date(Date.now() + IST).toISOString().slice(0, 10);
@@ -18,6 +19,8 @@ const HEADERS = { 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollo
 const api = (data, status = 200) => json(data, status, HEADERS);
 const done = ([status, error, extra]) => status === 200 ? api({ ok: true, ...(extra || {}) }) : api({ ok: false, error, ...(extra || {}) }, status);
 const R = (s, e, x) => [s, e, x];
+// Only a manager (Sherly, Dr Akshara) or the MD/super admin may receive goods without an approved order.
+const canSkipPO = async (env, me) => me.role === 'manager' || isSuper(me, await settings(env));
 const OK = x => [200, null, x];
 const canManage = u => u.admin || u.role === 'manager';
 const deny = () => api({ ok: false, error: 'Managers or admins only.' }, 403);
@@ -41,6 +44,7 @@ export async function stockRoute(request, env, me, p, m, b, q) {
   if ((r = p.match(/^\/suppliers\/(\d+)$/)) && m === 'GET') { const d = await supplierDetail(env, +r[1]); return d ? api({ ok: true, ...d }) : api({ ok: false, error: 'Not found' }, 404); }
   if ((r = p.match(/^\/suppliers\/(\d+)$/)) && m === 'PUT') { if (!canManage(me)) return deny(); return done(await saveSupplier(env, me, +r[1], b)); }
   if (p === '/supplier-payments' && m === 'POST') { if (!canManage(me)) return deny(); return done(await addSupplierPayment(env, me, b)); }
+  if ((r = p.match(/^\/supplier-payments\/(\d+)\/link$/)) && m === 'POST') { if (!canManage(me)) return deny(); return done(await linkSupplierPayment(env, me, +r[1], b)); }
   if ((r = p.match(/^\/supplier-payments\/(\d+)\/void$/)) && m === 'POST') { if (!canManage(me)) return deny(); return done(await voidSupplierPayment(env, me, +r[1], b)); }
 
   if (p === '/stock' && m === 'GET') { const [items, alerts] = await Promise.all([stockList(env), stockAlerts(env)]); return api({ ok: true, items, alerts }); }
@@ -84,7 +88,7 @@ async function supplierDetail(env, id) {
   const s = (await suppliers(env)).find(x => x.id === id);
   if (!s) return null;
   const [grns, pays, pos] = await Promise.all([
-    env.DB.prepare('SELECT id, grn_no, received_date, supplier_invoice_no, total, legacy FROM cl_grns WHERE supplier_id=? ORDER BY received_date DESC, id DESC LIMIT 100').bind(id).all(),
+    env.DB.prepare('SELECT id, grn_no, received_date, supplier_invoice_no, total, legacy, po_id, notes FROM cl_grns WHERE supplier_id=? ORDER BY received_date DESC, id DESC LIMIT 100').bind(id).all(),
     env.DB.prepare('SELECT p.*, st.name staff_name FROM cl_supplier_payments p LEFT JOIN ems_staff st ON st.id=p.staff_id WHERE p.supplier_id=? ORDER BY p.paid_on DESC, p.id DESC LIMIT 100').bind(id).all(),
     env.DB.prepare('SELECT id, po_no, order_date, status, total FROM cl_pos WHERE supplier_id=? ORDER BY id DESC LIMIT 50').bind(id).all(),
   ]);
@@ -109,10 +113,47 @@ export async function addSupplierPayment(env, me, b) {
   const ref = clean(b.reference, 80);
   if (mode !== 'cash' && ref.length < 3) return R(400, 'Enter the payment reference (UTR / cheque no.).');
   const paidOn = isDate(b.paid_on) && b.paid_on <= today() ? b.paid_on : today();
+  const link = await checkPayLink(env, sid, b, amount, null);
+  if (link[0] !== 200) return link;
+  const { grnId, poId } = link[2];
   const res = await env.DB.prepare('INSERT INTO cl_supplier_payments (supplier_id, grn_id, po_id, amount, paid_on, mode, reference, notes, staff_id) VALUES (?,?,?,?,?,?,?,?,?)')
-    .bind(sid, parseInt(b.grn_id, 10) || null, parseInt(b.po_id, 10) || null, amount, paidOn, mode, nz(ref), nz(clean(b.notes, 200)), me.id).run();
+    .bind(sid, grnId, poId, amount, paidOn, mode, nz(ref), nz(clean(b.notes, 200)), me.id).run();
   await audit(env, me, 'supplier.pay', 'supplier', sid, `₹${amount} ${mode} ${ref}`);
   return OK({ id: res.meta.last_row_id });
+}
+// A supplier payment must be against a bill (goods received) or, as an advance, against an approved purchase order.
+// b.link may be 'g:<grn id>' or 'p:<po id>'; b.grn_id / b.po_id also accepted. exceptId = payment being re-linked.
+async function checkPayLink(env, sid, b, amount, exceptId) {
+  const lk = String(b.link || ''), grnId = parseInt(lk.startsWith('g:') ? lk.slice(2) : b.grn_id, 10) || null, poId = grnId ? null : parseInt(lk.startsWith('p:') ? lk.slice(2) : b.po_id, 10) || null;
+  const ex = exceptId || 0;
+  if (grnId) {
+    const g = await env.DB.prepare('SELECT id, grn_no FROM cl_grns WHERE id=? AND supplier_id=?').bind(grnId, sid).first();
+    if (!g) return R(400, 'That bill is not for this supplier.');
+    const t = await env.DB.prepare(`SELECT (SELECT COALESCE(SUM(total),0) FROM cl_grns WHERE supplier_id=?1) billed,
+        (SELECT COALESCE(SUM(amount),0) FROM cl_supplier_payments WHERE supplier_id=?1 AND voided=0 AND id<>?2) paid`).bind(sid, ex).first();
+    const owed = r2(t.billed - t.paid);
+    if (amount > owed + 1) return R(400, `This is more than the ${'₹' + Math.max(0, owed).toLocaleString('en-IN')} owed on this supplier's bills. Enter the missing bill (goods received) first — or, if it is an advance, link it to the approved purchase order.`);
+    return [200, null, { grnId, poId: null }];
+  }
+  if (poId) {
+    const po = await env.DB.prepare('SELECT id, po_no, status, total FROM cl_pos WHERE id=? AND supplier_id=?').bind(poId, sid).first();
+    if (!po) return R(400, 'That order is not for this supplier.');
+    if (!['approved', 'part_received', 'received'].includes(po.status)) return R(400, `${po.po_no} is ${po.status.replace('_', ' ')} — an advance can only be paid against an approved order.`);
+    const pd = await env.DB.prepare('SELECT COALESCE(SUM(amount),0) s FROM cl_supplier_payments WHERE po_id=? AND voided=0 AND id<>?').bind(poId, ex).first();
+    const left = r2(po.total - pd.s);
+    if (amount > left + 1) return R(400, `The advance is more than the ₹${Math.max(0, left).toLocaleString('en-IN')} left on ${po.po_no}.`);
+    return [200, null, { grnId: null, poId }];
+  }
+  return R(400, "Link the payment to the supplier's bill (goods received). If the bill is not entered yet, enter it in Stock → Goods received first. An advance must be linked to the approved purchase order.");
+}
+async function linkSupplierPayment(env, me, id, b) {
+  const p = await env.DB.prepare('SELECT * FROM cl_supplier_payments WHERE id=? AND voided=0').bind(id).first();
+  if (!p) return R(404, 'Not found.');
+  const link = await checkPayLink(env, p.supplier_id, b, p.amount, id);
+  if (link[0] !== 200) return link;
+  await env.DB.prepare('UPDATE cl_supplier_payments SET grn_id=?, po_id=? WHERE id=?').bind(link[2].grnId, link[2].poId, id).run();
+  await audit(env, me, 'supplier.pay_link', 'supplier', p.supplier_id, `Payment #${id} ₹${p.amount} linked to ${link[2].grnId ? 'GRN #' + link[2].grnId : 'PO #' + link[2].poId}`);
+  return OK();
 }
 async function voidSupplierPayment(env, me, id, b) {
   const reason = clean(b.reason, 200); if (reason.length < 5) return R(400, 'Give the reason.');
@@ -478,6 +519,11 @@ async function postGRN(env, me, b) {
     if (!['approved', 'part_received'].includes(po.status)) return R(400, po.status === 'draft' ? 'The order must be approved before goods are received against it.' : 'That order is no longer open.');
     poLines = (await env.DB.prepare('SELECT * FROM cl_po_lines WHERE po_id=?').bind(poId).all()).results || [];
   }
+  const noPo = poId ? '' : clean(b.no_po_reason, 200);
+  if (!poId) {
+    if (!(await canSkipPO(env, me))) return R(400, 'Goods must be received against an approved purchase order. Raise the order and get it approved first — only the manager can receive goods without one.');
+    if (noPo.length < 10) return R(400, 'Give the reason there is no purchase order (at least 10 characters). It is recorded on the GRN.');
+  }
   const rd = isDate(b.received_date) && b.received_date <= today() ? b.received_date : today();
   const invNo = clean(b.supplier_invoice_no, 40), invDate = isDate(b.supplier_invoice_date) ? b.supplier_invoice_date : null;
   if (invNo) {
@@ -514,7 +560,7 @@ async function postGRN(env, me, b) {
     no = await nextNo(env, 'cl_grns', 'grn_no', 'GRN');
     try {
       id = (await env.DB.prepare('INSERT INTO cl_grns (grn_no, po_id, supplier_id, received_date, supplier_invoice_no, supplier_invoice_date, taxable, cgst, sgst, igst, total, notes, received_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
-        .bind(no, poId, sid, rd, nz(invNo), invDate, taxable, cgst, sgst, igst, r2(taxable + tax + adj), nz(clean(b.notes, 300)), me.id).run()).meta.last_row_id;
+        .bind(no, poId, sid, rd, nz(invNo), invDate, taxable, cgst, sgst, igst, r2(taxable + tax + adj), nz([noPo && 'No purchase order: ' + noPo, clean(b.notes, 300)].filter(Boolean).join(' · ')), me.id).run()).meta.last_row_id;
     } catch (e) { if (!/UNIQUE/i.test(String(e))) throw e; }
   }
   for (const l of lines) {
@@ -529,7 +575,7 @@ async function postGRN(env, me, b) {
     const open = await env.DB.prepare('SELECT COUNT(*) n FROM cl_po_lines WHERE po_id=? AND qty_received < qty - 1e-9').bind(poId).first();
     await env.DB.prepare('UPDATE cl_pos SET status=? WHERE id=?').bind(open.n ? 'part_received' : 'received', poId).run();
   }
-  await audit(env, me, 'grn.post', 'grn', id, `${no} · ${sup.name} · ₹${r2(taxable + tax + adj)}`);
+  await audit(env, me, noPo ? 'grn.post_no_po' : 'grn.post', 'grn', id, `${no} · ${sup.name} · ₹${r2(taxable + tax + adj)}${noPo ? ' · WITHOUT PO: ' + noPo : ''}`);
   return OK({ id, grn_no: no });
 }
 

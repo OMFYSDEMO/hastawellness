@@ -6,7 +6,7 @@ import {
 import { leadFollowModal, fuSummary } from '../ems/leadfu.js?v=1';
 import { viewShop } from './shop.js?v=7';
 import { viewCompany } from './company.js?v=2';
-import { viewBank } from './bank.js?v=1';
+import { viewBank } from './bank.js?v=2';
 import { viewRecruit, viewInduction, myInductionCard } from './recruit.js?v=1';
 
 const app = document.getElementById('app');
@@ -2230,14 +2230,19 @@ async function viewGRN(id) {
 async function newGRN(poId) {
   const sups = (await suppliersList()).filter(x => x.active);
   const cat = await products();
+  const openPOs = poId ? [] : ((await api('/clinic/pos?status=open')).pos || []).filter(x => ['approved', 'part_received'].includes(x.status) && !x.legacy);
   let po = null, lines = [];
   if (poId) {
     const d = await api('/clinic/pos/' + poId); po = d.po;
     lines = d.lines.filter(l => l.qty - (l.qty_received || 0) > 0).map(l => ({ po_line_id: l.id, item_id: l.item_id, name: l.name, ordered: l.qty - (l.qty_received || 0), qty: r2(l.qty - (l.qty_received || 0)), free_qty: 0, unit_cost: l.unit_cost, gst_rate: l.gst_rate, batch_no: '', expiry: '', track_batch: l.track_batch }));
   }
   MAIN.innerHTML = `<a href="${po ? '#/po/' + po.id : '#/stock?tab=grn'}" class="crumb">${icon('arrow-left', 16)}${po ? esc(po.po_no) : 'Goods received'}</a>
-    <div class="head"><div><h1>Receive goods</h1><p>${po ? `Against ${esc(po.po_no)} · ${esc(po.supplier_name)}` : 'Without a purchase order'}. Check quantities, batch numbers and expiry dates against the supplier's invoice.</p></div></div>
-    <section class="panel" style="margin-bottom:16px"><form data-h class="stack" style="gap:12px"><div class="grid3">${field('Supplier', sel('supplier_id', [['', 'Choose…'], ...sups.map(x => [x.id, x.name])], po ? po.supplier_id : '', po ? 'disabled' : ''))}${field('Received on', inp('received_date', today(), 'type="date"'))}${field('Round-off (₹)', inp('round_off', '0', 'type="number" step="0.01"'), 'to match the invoice total')}</div>
+    <div class="head"><div><h1>Receive goods</h1><p>${po ? `Against ${esc(po.po_no)} · ${esc(po.supplier_name)}. ` : ''}Check quantities, batch numbers and expiry dates against the supplier's invoice.</p></div></div>
+    ${po ? '' : `<section class="panel" style="margin-bottom:16px;border-left:4px solid var(--gold,#c9a227)"><b>Goods are received against an approved purchase order.</b>
+      <p class="small muted" style="margin:6px 0 10px">Pick the order below. No order yet? Raise one in <a href="#/po/new">New order</a> and get it approved first.</p>
+      ${openPOs.length ? `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">${field('Approved order', sel('pick_po', [['', 'Choose…'], ...openPOs.map(x => [x.id, `${x.po_no} · ${x.supplier_name} · ${money(x.total)}`])], ''))}<button class="btn sm gold" data-usepo>Receive against this order</button></div>` : '<p class="small">There are no approved orders waiting to be received.</p>'}
+      ${canMgr() ? `<details style="margin-top:12px"><summary class="small" style="cursor:pointer">Manager only: receive without an order</summary><p class="small muted" style="margin:6px 0">Only for a genuine urgent purchase. The reason is printed on the GRN and recorded in the audit log.</p>${field('Reason there is no purchase order', inp('no_po_reason', '', 'maxlength="200" form="grnh" placeholder="e.g. urgent consumable bought locally for a patient that day"'))}</details>` : ''}</section>`}
+    <section class="panel" style="margin-bottom:16px"><form data-h id="grnh" class="stack" style="gap:12px"><div class="grid3">${field('Supplier', sel('supplier_id', [['', 'Choose…'], ...sups.map(x => [x.id, x.name])], po ? po.supplier_id : '', po ? 'disabled' : ''))}${field('Received on', inp('received_date', today(), 'type="date"'))}${field('Round-off (₹)', inp('round_off', '0', 'type="number" step="0.01"'), 'to match the invoice total')}</div>
       <div class="grid3">${field('Supplier invoice no.', inp('supplier_invoice_no', '', 'maxlength="40"'))}${field('Invoice date', inp('supplier_invoice_date', '', 'type="date"'))}${field('Notes', inp('notes', '', 'maxlength="300"'))}</div></form></section>
     <section class="panel flush"><div style="overflow-x:auto"><table class="t"><thead><tr><th>Product</th><th class="n">Qty</th><th class="n">Free</th><th class="n">Rate</th><th class="n">GST</th><th>Batch no.</th><th>Expiry</th><th class="n">Amount</th><th></th></tr></thead><tbody data-lines></tbody></table></div>
       <div style="padding:14px 16px;border-top:1px solid var(--line-soft)" data-add></div>
@@ -2256,11 +2261,14 @@ async function newGRN(poId) {
     tbody.querySelectorAll('[data-rm]').forEach(x => x.onclick = () => { lines.splice(+x.dataset.rm, 1); draw(); });
   };
   MAIN.querySelector('[name=round_off]').onchange = draw;
+  const usePo = MAIN.querySelector('[data-usepo]');
+  if (usePo) usePo.onclick = () => { const v = MAIN.querySelector('[name=pick_po]').value; if (!v) return toast('Choose the order first', true); go('#/grn/new?po=' + v); };
   draw();
   productPicker(MAIN.querySelector('[data-add]'), it => { lines.push({ item_id: it.id, name: it.name, qty: 1, free_qty: 0, unit_cost: it.cost || 0, gst_rate: GSTR.includes(it.gst_rate) ? it.gst_rate : 0, batch_no: '', expiry: '', track_batch: it.track_batch }); draw(); });
   MAIN.querySelector('[data-post]').onclick = e => {
     const h = formData(MAIN.querySelector('[data-h]'));
     if (po) h.supplier_id = po.supplier_id;
+    else { const r = MAIN.querySelector('[name=no_po_reason]'); h.no_po_reason = r ? r.value : ''; }
     busy(e.target, () => api('/clinic/grns', { method: 'POST', body: { ...h, po_id: po ? po.id : null, lines } })).then(r => { toast(`${r.grn_no} posted — stock updated`); go('#/grn/' + r.id); }).catch(() => {});
   };
 }
@@ -2286,12 +2294,18 @@ function supplierForm(s) {
     actions: '<button class="btn ghost" data-close>Cancel</button><button class="btn" data-save>Save</button>',
     onMount(el, close) { const b = el.querySelector('[data-save]'); b.onclick = () => { const f = el.querySelector('[data-f]'); busy(b, () => api(s.id ? '/clinic/suppliers/' + s.id : '/clinic/suppliers', { method: s.id ? 'PUT' : 'POST', body: { ...formData(f), active: f.active ? f.active.checked : true } }), true).then(() => { close(); toast('Saved'); SUP = null; route(); }).catch(e => toast(e.message, true)); }; } });
 }
+function payLinkOpts(d) {
+  const bills = d.grns.map(g => [`g:${g.id}`, `Bill ${g.grn_no}${g.supplier_invoice_no ? ' · inv ' + g.supplier_invoice_no : ''} · ${fDate(g.received_date)} · ${money(g.total)}`]);
+  const pos = (d.pos || []).filter(o => ['approved', 'part_received', 'received'].includes(o.status)).map(o => [`p:${o.id}`, `Advance on ${o.po_no} · ${money(o.total)}`]);
+  return [['', bills.length || pos.length ? 'Choose…' : 'No bills or approved orders — enter the bill first'], ...bills, ...pos];
+}
+window.payLinkOpts = payLinkOpts;
 async function supplierModal(id) {
   const d = await api('/clinic/suppliers/' + id), s = d.supplier;
   modal({ title: s.name, wide: true, body: `<div class="kpis" style="margin-bottom:14px"><div class="kpi"><div class="l">Goods received</div><div class="v money" style="font-size:20px">${money(s.billed)}</div></div><div class="kpi"><div class="l">Paid</div><div class="v money" style="font-size:20px">${money(s.paid)}</div></div><div class="kpi"><div class="l">Balance</div><div class="v money" style="font-size:20px">${money(s.balance)}</div><div class="s">${s.terms_days ? s.terms_days + ' days credit' : ''}</div></div></div>
       <p class="small muted" style="margin-bottom:10px">${esc([s.gstin && 'GSTIN ' + s.gstin, s.contact, s.phone, s.email, s.city].filter(Boolean).join(' · '))}</p>
       ${canMgr() ? `<div style="display:flex;gap:8px;margin-bottom:12px"><button class="btn sm gold" data-pay>${icon('wallet', 15)}Record payment</button><button class="btn sm ghost" data-edit>${icon('pencil', 15)}Edit</button></div><div data-form></div>` : ''}
-      <h4 style="margin:8px 0">Payments</h4>${d.payments.length ? `<table class="t"><tbody>${d.payments.map(p => `<tr${p.voided ? ' style="opacity:.5;text-decoration:line-through"' : ''}><td class="small">${esc(fDate(p.paid_on))}</td><td class="small">${esc(PAYM[p.mode] || p.mode)}${p.reference ? ' · ' + esc(p.reference) : ''}${p.notes ? `<div class="muted">${esc(p.notes)}</div>` : ''}</td><td class="n money">${money(p.amount)}</td><td>${!p.voided && canMgr() ? `<button class="btn sm quiet" data-void="${p.id}">Void</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '<p class="small muted">None yet.</p>'}
+      <h4 style="margin:8px 0">Payments</h4>${d.payments.length ? `<table class="t"><tbody>${d.payments.map(p => `<tr${p.voided ? ' style="opacity:.5;text-decoration:line-through"' : ''}><td class="small">${esc(fDate(p.paid_on))}</td><td class="small">${esc(PAYM[p.mode] || p.mode)}${p.reference ? ' · ' + esc(p.reference) : ''}${p.notes ? `<div class="muted">${esc(p.notes)}</div>` : ''}${p.voided ? '' : p.grn_id ? `<div class="muted">for ${esc((d.grns.find(g => g.id === p.grn_id) || {}).grn_no || 'bill')}</div>` : p.po_id ? `<div class="muted">advance on ${esc((d.pos.find(o => o.id === p.po_id) || {}).po_no || 'order')}</div>` : '<div><span class="pill" style="background:#fdecea;color:#a3261b">Not linked to a bill</span></div>'}</td><td class="n money">${money(p.amount)}</td><td style="white-space:nowrap">${!p.voided && canMgr() && !p.grn_id && !p.po_id ? `<button class="btn sm ghost" data-link="${p.id}">Link</button> ` : ''}${!p.voided && canMgr() ? `<button class="btn sm quiet" data-void="${p.id}">Void</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '<p class="small muted">None yet.</p>'}
       <h4 style="margin:14px 0 8px">Goods received</h4>${d.grns.length ? `<table class="t"><tbody>${d.grns.map(g => `<tr><td><a href="#/grn/${g.id}">${esc(g.grn_no)}</a></td><td class="small">${esc(fDate(g.received_date))}</td><td class="small">${esc(g.supplier_invoice_no || '')}</td><td class="n money">${money(g.total)}</td></tr>`).join('')}</tbody></table>` : '<p class="small muted">None yet.</p>'}`,
     actions: '<button class="btn ghost" data-close>Close</button>',
     onMount(el, close) {
@@ -2301,9 +2315,14 @@ async function supplierModal(id) {
       el.querySelector('[data-pay]').onclick = () => {
         const form = el.querySelector('[data-form]');
         form.innerHTML = `<section class="panel" style="margin-bottom:12px"><form data-f class="stack" style="gap:10px"><div class="grid3">${field('Amount (₹)', inp('amount', s.balance > 0 ? s.balance : '', 'type="number" min="0" step="0.01"'))}${field('Paid on', inp('paid_on', today(), 'type="date"'))}${field('Mode', sel('mode', Object.entries(PAYM), 'bank'))}</div>
-          <div class="grid2">${field('Reference (UTR / cheque no.)', inp('reference', '', 'maxlength="80"'))}${field('Against GRN', sel('grn_id', [['', '—'], ...d.grns.filter(g => !g.legacy).map(g => [g.id, `${g.grn_no} · ${money(g.total)}`])], ''))}</div>${field('Notes', inp('notes', '', 'maxlength="200"'))}</form><button class="btn sm" data-go style="margin-top:10px">Save payment</button></section>`;
+          <div class="grid2">${field('Reference (UTR / cheque no.)', inp('reference', '', 'maxlength="80"'))}${field('Against', sel('link', payLinkOpts(d), ''), 'a bill, or an approved order for an advance')}</div>${field('Notes', inp('notes', '', 'maxlength="200"'))}</form><button class="btn sm" data-go style="margin-top:10px">Save payment</button></section>`;
         form.querySelector('[data-go]').onclick = e => busy(e.target, () => api('/clinic/supplier-payments', { method: 'POST', body: { supplier_id: id, ...formData(form.querySelector('[data-f]')) } }), true).then(() => { close(); toast('Payment recorded'); SUP = null; route(); }).catch(er => toast(er.message, true));
       };
+      el.querySelectorAll('[data-link]').forEach(b => b.onclick = () => {
+        const form = el.querySelector('[data-form]'), pid = b.dataset.link;
+        form.innerHTML = `<section class="panel" style="margin-bottom:12px"><form data-l class="stack" style="gap:10px">${field('Link this payment to', sel('link', payLinkOpts(d), ''))}</form><p class="small muted" style="margin:6px 0 0">If the bill is not in the list, enter it first in Stock → Goods received.</p><button class="btn sm" data-lgo style="margin-top:10px">Save link</button></section>`;
+        form.querySelector('[data-lgo]').onclick = e => busy(e.target, () => api(`/clinic/supplier-payments/${pid}/link`, { method: 'POST', body: formData(form.querySelector('[data-l]')) }), true).then(() => { close(); toast('Payment linked'); SUP = null; route(); }).catch(er => toast(er.message, true));
+      });
       el.querySelectorAll('[data-void]').forEach(b => b.onclick = () => { const reason = prompt('Reason for voiding this payment:'); if (!reason) return; api(`/clinic/supplier-payments/${b.dataset.void}/void`, { method: 'POST', body: { reason } }).then(() => { close(); toast('Voided'); SUP = null; route(); }).catch(e => toast(e.message, true)); });
     } });
 }

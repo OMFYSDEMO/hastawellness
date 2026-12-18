@@ -300,7 +300,7 @@ async function createFor(env, me, line, b) {
     entity = 'expense';
   } else if (b.type === 'supplier_payment') {
     if (line.debit <= 0) return [400, 'Only money paid out can be a supplier payment.'];
-    res = await addSupplierPayment(env, me, { supplier_id: b.supplier_id, amount: amt, paid_on: line.txn_date, mode: b.mode || 'bank', reference: ref, notes: b.notes || 'Entered from the bank statement' });
+    res = await addSupplierPayment(env, me, { supplier_id: b.supplier_id, link: b.link, amount: amt, paid_on: line.txn_date, mode: b.mode || 'bank', reference: ref, notes: b.notes || 'Entered from the bank statement' });
     entity = 'supplier_payment';
   } else if (b.type === 'director_loan') {
     res = await saveLoan(env, me, { person_id: b.person_id, kind: line.credit > 0 ? 'in' : 'out', amount: amt, txn_date: line.txn_date, mode: b.mode || 'bank', reference: ref, note: b.note || 'Entered from the bank statement' });

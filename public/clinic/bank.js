@@ -142,14 +142,18 @@ function createModal(D, l, reload) {
       box.innerHTML = `<form data-f class="stack">
         <div style="display:flex;gap:14px;flex-wrap:wrap">${types.map(([k, t], i) => `<label style="display:flex;gap:6px;align-items:center"><input type="radio" name="type" value="${k}" ${i === 0 ? 'checked' : ''}> ${t}</label>`).join('')}</div>
         <div data-x="expense" class="stack">${field('Category', sel('category', [['', 'Choose…'], ...D.cats.map(c => [c, c])], ''))}<div class="grid2">${field('Paid to', inp('payee', '', 'maxlength="100"'))}${field('Paid by', sel('mode', Object.entries(D.exp_modes).filter(([k]) => k !== 'cash'), /PCA:|POS/.test(l.description) ? 'card' : /UPI/.test(l.description) ? 'upi' : 'bank'))}</div>${field('What it was for', inp('description', '', 'maxlength="200"'))}${field('Bill / invoice no.', inp('bill_no', '', 'maxlength="60"'), 'optional')}</div>
-        <div data-x="supplier_payment" class="stack" hidden>${field('Supplier', sel('supplier_id', [['', 'Choose…'], ...sup], guessSup))}<p class="small muted">Then enter the supplier's bill (GRN) in Stock if it isn't there yet.</p></div>
+        <div data-x="supplier_payment" class="stack" hidden>${field('Supplier', sel('supplier_id', [['', 'Choose…'], ...sup], guessSup))}<div data-plink></div><p class="small muted">The payment must be against the supplier's bill (goods received), or an approved order if it was an advance. If the bill is not entered yet, enter it in Stock first and come back.</p></div>
         <div data-x="director_loan" class="stack" hidden>${dirs.length ? field('Director', sel('person_id', dirs, dirs[0][0])) : '<p>Add the directors in Company docs first.</p>'}</div>
         ${field('Bank reference', inp('reference', C.ref || l.ref || '', 'maxlength="80"'))}</form>
         ${!out ? '<p class="small muted">A patient payment or cash deposit? Record it in the patient’s bill or the cash book first, then use <b>Match</b>.</p>' : ''}`;
       sv.disabled = false;
       const f = box.querySelector('[data-f]');
       const show = () => { const t = formData(f).type; box.querySelectorAll('[data-x]').forEach(x => x.hidden = x.dataset.x !== t); };
-      f.onchange = show; show();
+      const plink = box.querySelector('[data-plink]'); let lastSup = null;
+      const loadLinks = async () => { const sid = f.supplier_id && f.supplier_id.value; if (!plink || sid === lastSup) return; lastSup = sid; if (!sid) { plink.innerHTML = ''; return; }
+        const d = await api('/clinic/suppliers/' + sid).catch(() => null); if (!d || f.supplier_id.value !== sid) return;
+        plink.innerHTML = field('Against', sel('link', window.payLinkOpts ? window.payLinkOpts(d) : [['', '—']], ''), 'bill, or approved order for an advance'); };
+      f.onchange = () => { show(); loadLinks(); }; show(); loadLinks();
       sv.onclick = () => busy(sv, () => api(`/clinic/bank/lines/${l.id}/create`, { method: 'POST', body: formData(f) }), true).then(() => { toast('Entry added and matched'); close(); reload(); }).catch(e => toast(e.message, true));
     } });
 }
